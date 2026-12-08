@@ -51,6 +51,12 @@ mv results/replay/index.json results/index_replay.json
 rm -f results/replay/membership_fixture.json
 rmdir results/replay
 
+# Membership-structure comparison: the same leaf writes into an authenticated skip list.
+$BENCH trie --events "$EVENTS" --checkpoints "$CHECKPOINTS" --retain 8 --out results
+
+# Sensitivity of the unit costs to workload parameters and to the epoch size.
+$BENCH sensitivity --events "$RETAIN_EVENTS" --out results
+
 $BENCH retain  --events "$RETAIN_EVENTS" --retains 1,2,4,8,16,32 --out results
 $BENCH write   --tx "$WRITE_TX" --betas 1,2,4,8 --out results
 $BENCH payload --tx "$WRITE_TX" --ws 64,128,256,512,1024,2048 --out results

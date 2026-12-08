@@ -2,8 +2,7 @@
 
 Tamper-evident data lineage for autonomous AI agents on EVM-compatible
 blockchains — reference implementation accompanying the paper
-*"Efficient Tamper-Evident Data Lineage in EVM-Based Blockchains for
-Autonomous AI Agents"*.
+*"EVM-Lineage: Tamper-Evident Data Lineage for AI Agents on Blockchains"*.
 
 EVM-Lineage records which inputs an agent read, which outputs it produced
 and which speculative branches it explored. The records live off-chain in an
@@ -19,7 +18,7 @@ This repository is a **reference implementation**. Everything is in memory
 and runs in one process.
 
 * **Python layer** (`agent/evm_lineage.py`, stdlib only): the reference for
-  every data structure and protocol step — the EPSL index, verified queries,
+  every data structure and protocol step — the EPLI index, verified queries,
   the five-phase Branch Commit Protocol, the prune log, epoch payloads, and
   an in-memory anchor with the contract's rules.
 * **Rust engine** (`engine/`): the same constructions, byte for byte, built
@@ -52,9 +51,10 @@ content) has a record `(h, epoch0, parents, children)`. Each of the two lists
 is append-only and grouped by the epoch in which it grew; a hash chain over
 the groups summarises it.
 
-**Index.** The records are the leaves of an authenticated skip list keyed by
-`h`. Levels are derived from the key, so the root depends only on the set of
-records. The list is persistent: sealing an epoch copies the paths of the
+**Index.** The records are the leaves of a binary Merkle Patricia trie keyed
+by `h`, whose branch labels are the sorted-pair hash of their children. The
+shape follows from the keys, so the root depends only on the set of
+records. The trie is persistent: sealing an epoch copies the paths of the
 records that changed and shares the rest with earlier versions, so a version
 stays readable for as long as it is retained.
 
@@ -91,8 +91,8 @@ is marked disputed.
 | Pair hash | `pair(a, b) = H(min(a, b) ‖ max(a, b))` |
 | Adjacency chain link | `D' = H(D ‖ be64(epoch) ‖ be32(k) ‖ h_1 … h_k)`, `h_i` ascending, `D_0 = 0` |
 | Record digest | `d = H(h ‖ be64(epoch0) ‖ D_parents ‖ D_children)` |
-| Skip-list leaf | `leaf = H(H(h ‖ d))` |
-| Skip-list level | trailing zero bits of `h`, capped at 31 |
+| Trie leaf | `leaf = H(H(h ‖ d))` |
+| Trie branch | `label = H(min(l, r) ‖ max(l, r))` over the two child labels |
 | Prune-log leaf | `H(96-byte entry)` |
 
 The leaf is double-hashed so that an interior node (hash of 64 bytes) can
@@ -108,14 +108,15 @@ evmlineage/
 │   ├── evm_lineage.py           — reference implementation and its tests
 │   └── dataset_gen.py           — Python-side measurement harness
 ├── engine/                      — Rust engine
-│   ├── src/skiplist.rs          — persistent authenticated skip list
-│   ├── src/epsl.rs              — records, sealing, queries, proofs, verify_query
+│   ├── src/trie.rs              — persistent Merkle Patricia trie (the index's membership structure)
+│   ├── src/epli.rs              — records, sealing, queries, proofs, verify_query
 │   ├── src/bcp.rs               — five phases, InMemoryAnchor, PruneLog
 │   ├── src/blob.rs              — epoch payload encoding
 │   ├── src/store.rs             — store for speculative writes
 │   ├── src/merkle.rs            — fixed-shape Merkle tree (prune log, baseline)
 │   ├── src/workload.rs          — AE-TPCC workload generator
 │   ├── src/baseline.rs          — flat-rebuild and replay baselines
+│   ├── src/skiplist.rs          — persistent authenticated skip list (membership-structure baseline)
 │   ├── src/config.rs            — cost model
 │   ├── src/bin/bench.rs         — measurement harness
 │   ├── src/main.rs              — demo
@@ -165,12 +166,12 @@ The tests were run with forge 1.7.1 and forge-std v1.16.1.
 ## Agent integration
 
 ```python
-from evm_lineage import (Bcp, Epsl, BlobPipeline, LineageService,
+from evm_lineage import (Bcp, Epli, BlobPipeline, LineageService,
                          WriteRequest, QueryRequest, sha256)
 
-epsl = Epsl()
-bcp  = Bcp(epsl, BlobPipeline(), epoch_size=512)
-svc  = LineageService(epsl, bcp)
+epli = Epli()
+bcp  = Bcp(epli, BlobPipeline(), epoch_size=512)
+svc  = LineageService(epli, bcp)
 
 # Record: sources -> targets (32-byte content hashes)
 svc.write_lineage(WriteRequest(
@@ -185,7 +186,7 @@ assert resp.anchored              # the proof verifies against the anchored root
 assert svc.verify(resp)           # independent re-check against the anchor
 ```
 
-Queries see sealed epochs only. `Epsl.query(..., pending=True)` also follows
+Queries see sealed epochs only. `Epli.query(..., pending=True)` also follows
 the edges of the open epoch; such an answer is fresh but carries no proof.
 `QueryRequest(h, epoch=e)` pins a query to an earlier epoch, and
 `max_depth=k` bounds it to `k` hops.
@@ -270,6 +271,8 @@ cd engine
 cargo run --release --bin bench -- index   --events 1000000 --replay-max 0 --out ../results
 # Replay baseline: a shorter run of the same stream that keeps the payloads
 cargo run --release --bin bench -- index   --events 300032 --replay-max 300032 --out ../results/replay
+# Membership-structure baseline: the same leaf writes into an authenticated skip list
+cargo run --release --bin bench -- trie    --events 1000000 --out ../results
 cargo run --release --bin bench -- retain  --out ../results
 cargo run --release --bin bench -- write   --tx 200000 --out ../results
 cargo run --release --bin bench -- payload --tx 200000 --out ../results

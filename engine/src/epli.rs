@@ -1,4 +1,4 @@
-// src/epsl.rs — Epoch-Pinned Skip List (EPSL)
+// src/epli.rs — Epoch-Pinned Lineage Index (EPLI)
 //
 // Mirrors agent/evm_lineage.py exactly; see that file for the prose.
 //
@@ -10,8 +10,8 @@
 //     digest = keccak256(h || be64(epoch0) || D_bwd || D_fwd)
 //     leaf   = keccak256(keccak256(h || digest))
 //
-// The leaves live in a persistent authenticated skip list keyed by h
-// (src/skiplist.rs). `seal` extends the chains of the vertices touched in
+// The leaves live in a persistent Merkle Patricia trie keyed by h
+// (src/trie.rs). `seal` extends the chains of the vertices touched in
 // the open epoch, writes their new leaves by path copying, and returns the
 // root that the BCP anchors on-chain (Invariant I1). A query pinned to a
 // sealed epoch returns, per expanded vertex, its record as of that epoch
@@ -21,22 +21,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
-use crate::skiplist::{self, Link};
+use crate::trie::{self, Link};
 use crate::store::{Epoch, VertexHash};
 use crate::{hash_pair, keccak256};
 
-pub use crate::skiplist::sentinel_leaf;
-
-/// Highest skip-list level.
-pub const L_MAX: u8 = 31;
-
-/// Deterministic level of key `h`: trailing zero bits of h (big-endian),
-/// capped at L_MAX. The low-order end is used on purpose: the list is
-/// ordered by h, so high-order bits would give neighbours equal levels.
-pub fn skip_level(h: &VertexHash) -> u8 {
-    let v = u32::from_be_bytes([h[28], h[29], h[30], h[31]]);
-    if v == 0 { L_MAX } else { (v.trailing_zeros() as u8).min(L_MAX) }
-}
+pub use crate::trie::empty_root;
 
 /// One link of an adjacency chain (neighbours added in `epoch`, ascending).
 pub fn chain_link(head: &VertexHash, epoch: Epoch, hashes: &[VertexHash]) -> VertexHash {
@@ -59,7 +48,7 @@ pub fn record_digest(h: &VertexHash, epoch0: Epoch,
     keccak256(&buf)
 }
 
-/// Skip-list leaf keccak256(keccak256(h || digest)) — the value that
+/// Trie leaf keccak256(keccak256(h || digest)) — the value that
 /// LineageAnchor.slash recomputes from (vertexHash, digest).
 pub fn node_leaf(h: &VertexHash, digest: &VertexHash) -> VertexHash {
     let mut buf = [0u8; 64];
@@ -71,11 +60,19 @@ pub fn node_leaf(h: &VertexHash, digest: &VertexHash) -> VertexHash {
 // ── Configuration and results ────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default)]
-pub struct EpslConfig {
+pub struct EpliConfig {
     /// Number of sealed versions kept readable (None = all). Roots of
     /// older epochs stay available; their versions can be rebuilt by
     /// replaying the epoch payloads.
     pub retain: Option<usize>,
+}
+
+/// Cost of the trie part of one seal (see `Epli::seal_traced`).
+#[derive(Clone, Copy, Debug)]
+pub struct SealTrace {
+    pub ns: u64,
+    pub hashes: u64,
+    pub new_nodes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,22 +299,22 @@ pub struct QueryResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EpslError {
+pub enum EpliError {
     NotSealed(Epoch),
     NotRetained(Epoch),
     BadDepth,
 }
 
-impl std::fmt::Display for EpslError {
+impl std::fmt::Display for EpliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            EpslError::NotSealed(e)   => write!(f, "epoch {e} is not sealed"),
-            EpslError::NotRetained(e) => write!(f, "epoch {e} is no longer retained"),
-            EpslError::BadDepth       => write!(f, "max_depth must be at least 1"),
+            EpliError::NotSealed(e)   => write!(f, "epoch {e} is not sealed"),
+            EpliError::NotRetained(e) => write!(f, "epoch {e} is no longer retained"),
+            EpliError::BadDepth       => write!(f, "max_depth must be at least 1"),
         }
     }
 }
-impl std::error::Error for EpslError {}
+impl std::error::Error for EpliError {}
 
 // ── Index state ──────────────────────────────────────────────────────────────
 //
@@ -353,20 +350,20 @@ struct Inner {
     first_new: u32,                      // vertices >= first_new were created in the open epoch
     epoch:    u32,                       // the open epoch
     edges:    u64,
-    root:     Link,                      // version of the last sealed epoch
-    versions: VecDeque<(u32, Link)>,
+    root:     Option<Link>,              // version of the last sealed epoch
+    versions: VecDeque<(u32, Option<Link>)>,
     roots:    Vec<EpochRoot>,
     seen:     Vec<u32>,                  // BFS scratch: stamp per vertex
     stamp:    u32,
 }
 
-pub struct Epsl {
-    cfg:   EpslConfig,
+pub struct Epli {
+    cfg:   EpliConfig,
     inner: Mutex<Inner>,
 }
 
-impl Default for Epsl {
-    fn default() -> Self { Epsl::new(EpslConfig::default()) }
+impl Default for Epli {
+    fn default() -> Self { Epli::new(EpliConfig::default()) }
 }
 
 #[inline]
@@ -481,14 +478,14 @@ impl Inner {
     }
 }
 
-impl Epsl {
-    pub fn new(cfg: EpslConfig) -> Self {
-        Epsl {
+impl Epli {
+    pub fn new(cfg: EpliConfig) -> Self {
+        Epli {
             cfg,
             inner: Mutex::new(Inner {
                 index: HashMap::new(), vtx: Vec::new(), arena: Vec::new(),
                 pending: Vec::new(), pending_set: HashSet::new(), first_new: 0,
-                epoch: 0, edges: 0, root: skiplist::new_list(),
+                epoch: 0, edges: 0, root: None,
                 versions: VecDeque::new(), roots: Vec::new(),
                 seen: Vec::new(), stamp: 0,
             }),
@@ -543,10 +540,17 @@ impl Epsl {
     }
 
     /// Seal the open epoch: extend the adjacency chains of the touched
-    /// vertices, write their new leaves into the skip list (copy on write)
+    /// vertices, write their new leaves into the trie (copy on write)
     /// and open the next epoch. The returned root is what the BCP submits
     /// to the anchor contract (Invariant I1).
-    pub fn seal(&self) -> EpochRoot {
+    pub fn seal(&self) -> EpochRoot { self.seal_traced(None).0 }
+
+    /// `seal`, for the benchmarks: also returns what the membership
+    /// structure alone cost (trie writes and the new root label) and,
+    /// if `sink` is given, appends the (key, leaf) pairs written, in key
+    /// order, so that another index can be fed the same updates.
+    pub fn seal_traced(&self, mut sink: Option<&mut Vec<(VertexHash, VertexHash, bool)>>)
+                       -> (EpochRoot, SealTrace) {
         let mut guard = self.inner.lock().unwrap();
         let g = &mut *guard;
         let e = g.epoch;
@@ -564,7 +568,7 @@ impl Epsl {
 
         // Touched vertices: the new ones plus the older endpoints of new
         // edges. They are processed in key order, so that consecutive
-        // updates share most of their search path, which the skip list
+        // updates share most of their search path, which the trie
         // changes in place after the first copy.
         let n = g.vtx.len() as u32;
         let mut old: Vec<u32> = pending.iter()
@@ -575,22 +579,29 @@ impl Epsl {
         dirty.extend(g.first_new..n);
         dirty.sort_unstable_by(|a, b| g.vtx[*a as usize].hash.cmp(&g.vtx[*b as usize].hash));
 
-        let mut root = g.root.clone();
-        for &id in &dirty {
+        // New leaves first, then the writes to the membership structure.
+        let leaves: Vec<VertexHash> = dirty.iter().map(|&id| {
             let v = &g.vtx[id as usize];
             let bwd = if v.bwd == NONE { [0u8; 32] } else { grp_head(&g.arena, v.bwd) };
             let fwd = if v.fwd == NONE { [0u8; 32] } else { grp_head(&g.arena, v.fwd) };
-            let leaf = node_leaf(&v.hash, &record_digest(&v.hash, v.epoch0 as u64, &bwd, &fwd));
-            if id >= g.first_new {
-                let lv = skip_level(&v.hash);
-                skiplist::grow(&mut root, lv);
-                skiplist::insert(&mut root, &v.hash, lv, &leaf);
-            } else {
-                let found = skiplist::update(&mut root, &v.hash, &leaf);
-                assert!(found, "index corrupt: sealed vertex missing from the skip list");
-            }
+            node_leaf(&v.hash, &record_digest(&v.hash, v.epoch0 as u64, &bwd, &fwd))
+        }).collect();
+        if let Some(out) = sink.as_mut() {
+            out.extend(dirty.iter().zip(&leaves)
+                .map(|(&id, leaf)| (g.vtx[id as usize].hash, *leaf, id >= g.first_new)));
         }
-        let er = EpochRoot { epoch: e as Epoch, root: root.label(),
+        let (k0, n0) = (crate::keccak_calls(), trie::live_nodes());
+        let t_index = std::time::Instant::now();
+        let mut root = g.root.clone();
+        for (&id, leaf) in dirty.iter().zip(&leaves) {
+            let fresh = trie::put(&mut root, &g.vtx[id as usize].hash, leaf);
+            assert_eq!(fresh, id >= g.first_new, "index corrupt: trie and vertex table disagree");
+        }
+        let label = trie::root_label(&root);
+        let trace = SealTrace { ns: t_index.elapsed().as_nanos() as u64,
+                                hashes: crate::keccak_calls() - k0,
+                                new_nodes: (trie::live_nodes() - n0) as u64 };
+        let er = EpochRoot { epoch: e as Epoch, root: label,
                              new_vertices: n - g.first_new, touched: dirty.len() as u32 };
         g.root = root.clone();
         g.versions.push_back((e, root));
@@ -600,7 +611,7 @@ impl Epsl {
         g.roots.push(er.clone());
         g.first_new = n;
         g.epoch += 1;
-        er
+        (er, trace)
     }
 
     // ── Roots ────────────────────────────────────────────────────────────
@@ -629,30 +640,30 @@ impl Epsl {
     // ── Verified queries (paper Algorithm 2) ─────────────────────────────
 
     pub fn query_bl(&self, target: &VertexHash, epoch: Option<Epoch>,
-                    max_depth: Option<u32>) -> Result<QueryResult, EpslError> {
+                    max_depth: Option<u32>) -> Result<QueryResult, EpliError> {
         self.query(target, QueryKind::Bl, epoch, max_depth, true)
     }
     pub fn query_fi(&self, source: &VertexHash, epoch: Option<Epoch>,
-                    max_depth: Option<u32>) -> Result<QueryResult, EpslError> {
+                    max_depth: Option<u32>) -> Result<QueryResult, EpliError> {
         self.query(source, QueryKind::Fi, epoch, max_depth, true)
     }
     /// Temporal slice: backward lineage in the graph as it stood at `epoch`,
     /// proven against that epoch's root.
     pub fn query_ts(&self, target: &VertexHash, epoch: Epoch,
-                    max_depth: Option<u32>) -> Result<QueryResult, EpslError> {
+                    max_depth: Option<u32>) -> Result<QueryResult, EpliError> {
         self.query(target, QueryKind::Ts, Some(epoch), max_depth, true)
     }
 
     /// Answer a lineage query pinned to a sealed epoch (default: the
     /// latest). With `prove == false` only the traversal is run.
     pub fn query(&self, origin: &VertexHash, kind: QueryKind, epoch: Option<Epoch>,
-                 max_depth: Option<u32>, prove: bool) -> Result<QueryResult, EpslError> {
-        if let Some(d) = max_depth { if d < 1 { return Err(EpslError::BadDepth); } }
+                 max_depth: Option<u32>, prove: bool) -> Result<QueryResult, EpliError> {
+        if let Some(d) = max_depth { if d < 1 { return Err(EpliError::BadDepth); } }
         let mut guard = self.inner.lock().unwrap();
         let g = &mut *guard;
         let e = match epoch {
             Some(e) => {
-                if e >= g.epoch as Epoch { return Err(EpslError::NotSealed(e)); }
+                if e >= g.epoch as Epoch { return Err(EpliError::NotSealed(e)); }
                 e as u32
             }
             None => {
@@ -660,11 +671,11 @@ impl Epsl {
                 g.epoch - 1
             }
         };
-        let version: Option<Link> = match g.versions.front() {
+        let version: Option<Option<Link>> = match g.versions.front() {
             Some(&(first, _)) if e >= first => Some(g.versions[(e - first) as usize].1.clone()),
             _ => None,
         };
-        if prove && version.is_none() { return Err(EpslError::NotRetained(e as Epoch)); }
+        if prove && version.is_none() { return Err(EpliError::NotRetained(e as Epoch)); }
         let oid = match g.index.get(origin) {
             Some(&id) if g.vtx[id as usize].epoch0 <= e => id,
             _ => return Ok(QueryResult { hashes: vec![], proof: None, epoch: Some(e as Epoch) }),
@@ -703,8 +714,8 @@ impl Epsl {
             if let (true, Some(ver)) = (prove, &version) {
                 let v = &g.vtx[id as usize];
                 let mut path = Vec::with_capacity(48);
-                let found = skiplist::path(ver, &v.hash, &mut path);
-                assert!(found, "index corrupt: vertex missing from sealed version");
+                let found = trie::path(ver, &v.hash, &mut path);
+                assert!(found.is_some(), "index corrupt: vertex missing from sealed version");
                 entries.push(ProofEntry {
                     h: v.hash, epoch0: v.epoch0 as Epoch,
                     groups: g.entry_groups(&offs),
@@ -717,7 +728,7 @@ impl Epsl {
         let proof = match (prove, &version) {
             (true, Some(ver)) => Some(QueryProof {
                 kind, origin: *origin, epoch: e as Epoch, max_depth,
-                root: ver.label(), entries }),
+                root: trie::root_label(ver), entries }),
             _ => None,
         };
         Ok(QueryResult { hashes, proof, epoch: Some(e as Epoch) })
@@ -769,11 +780,11 @@ impl Epsl {
         let v = &g.vtx[id as usize];
         if v.epoch0 > e { return None; }
         let mut path = Vec::new();
-        if !skiplist::path(ver, h, &mut path) { return None; }
+        trie::path(ver, h, &mut path)?;
         let digest = record_digest(h, v.epoch0 as u64,
                                    &head_as_of(&g.arena, v.bwd, e), &head_as_of(&g.arena, v.fwd, e));
         Some(MembershipProof { vertex: *h, epoch: e as Epoch, digest,
-                               leaf: node_leaf(h, &digest), path, root: ver.label() })
+                               leaf: node_leaf(h, &digest), path, root: trie::root_label(ver) })
     }
 
     // ── Introspection ────────────────────────────────────────────────────
@@ -794,8 +805,8 @@ impl Epsl {
         Some((list_len(&g.arena, v.bwd), list_len(&g.arena, v.fwd)))
     }
 
-    /// Bytes used by the vertex table and the adjacency arena (the skip
-    /// list and the hash index are not included).
+    /// Bytes used by the vertex table and the adjacency arena (the trie
+    /// and the hash index are not included).
     pub fn graph_heap_bytes(&self) -> usize {
         let g = self.inner.lock().unwrap();
         g.vtx.len() * std::mem::size_of::<Vtx>() + g.arena.len() * 4
@@ -814,8 +825,8 @@ mod tests {
     fn h(s: &str) -> VertexHash { sha256(s.as_bytes()) }
 
     /// v0 -> v1 -> ... one event per epoch.
-    fn chain(n: usize) -> (Epsl, Vec<VertexHash>, Vec<VertexHash>) {
-        let e = Epsl::default();
+    fn chain(n: usize) -> (Epli, Vec<VertexHash>, Vec<VertexHash>) {
+        let e = Epli::default();
         let vs: Vec<_> = (0..n).map(|i| h(&format!("chain-{i}"))).collect();
         let mut roots = Vec::new();
         e.insert(&[], &[vs[0]]);
@@ -827,21 +838,8 @@ mod tests {
     }
 
     #[test]
-    fn levels_use_low_order_bits() {
-        let mut k = [0u8; 32];
-        assert_eq!(skip_level(&k), L_MAX);
-        k[31] = 1; assert_eq!(skip_level(&k), 0);
-        k[31] = 8; assert_eq!(skip_level(&k), 3);
-        let mut hi = [0u8; 32]; hi[0] = 1;
-        assert_eq!(skip_level(&hi), L_MAX);
-        let n = 4096;
-        let ge1 = (0..n).filter(|i| skip_level(&h(&i.to_string())) >= 1).count();
-        assert!(ge1 > n * 45 / 100 && ge1 < n * 55 / 100);
-    }
-
-    #[test]
     fn insert_dedups_edges_and_ignores_self_loops() {
-        let e = Epsl::default();
+        let e = Epli::default();
         let (s, t) = (h("oracle"), h("decision"));
         assert_eq!(e.insert(&[s], &[t]), vec![s, t]);
         e.insert(&[s], &[t]);
@@ -852,12 +850,12 @@ mod tests {
 
     #[test]
     fn seal_opens_next_epoch_and_empty_epoch_keeps_root() {
-        let e = Epsl::default();
+        let e = Epli::default();
         assert!(e.latest_sealed().is_none());
         for i in 0..10 { e.insert(&[], &[h(&format!("item-{i}"))]); }
         let r0 = e.seal();
         assert_eq!((r0.epoch, r0.new_vertices, r0.touched), (0, 10, 10));
-        assert_ne!(r0.root, sentinel_leaf());
+        assert_ne!(r0.root, empty_root());
         let r1 = e.seal();
         assert_eq!((r1.epoch, r1.touched), (1, 0));
         assert_eq!(r1.root, r0.root);
@@ -868,7 +866,7 @@ mod tests {
     fn root_depends_only_on_records() {
         let evs = [(vec![h("a")], vec![h("b")]), (vec![h("b"), h("c")], vec![h("d")]),
                    (vec![], vec![h("e")])];
-        let (e1, e2) = (Epsl::default(), Epsl::default());
+        let (e1, e2) = (Epli::default(), Epli::default());
         for (s, t) in &evs { e1.insert(s, t); }
         for (s, t) in evs.iter().rev() { e2.insert(s, t); }
         assert_eq!(e1.seal().root, e2.seal().root);
@@ -876,7 +874,7 @@ mod tests {
 
     #[test]
     fn queries_are_pinned_to_sealed_epochs() {
-        let e = Epsl::default();
+        let e = Epli::default();
         let (s, t) = (h("oracle"), h("decision"));
         e.insert(&[s], &[t]);
         assert!(e.query_bl(&t, None, None).unwrap().hashes.is_empty());
@@ -887,7 +885,7 @@ mod tests {
         let p = res.proof.unwrap();
         assert_eq!(p.root, root);
         assert_eq!(verify_query(&p, &root), Some(vec![t, s]));
-        assert_eq!(e.query_bl(&t, Some(1), None).unwrap_err(), EpslError::NotSealed(1));
+        assert_eq!(e.query_bl(&t, Some(1), None).unwrap_err(), EpliError::NotSealed(1));
         assert!(e.query_bl(&h("unknown"), None, None).unwrap().proof.is_none());
     }
 
@@ -911,12 +909,12 @@ mod tests {
         assert!(p3.verify(root));
         p3.max_depth = Some(2); assert!(!p3.verify(root));   // padded
         p3.max_depth = Some(4); assert!(!p3.verify(root));   // incomplete
-        assert_eq!(e.query_bl(&vs[4], None, Some(0)).unwrap_err(), EpslError::BadDepth);
+        assert_eq!(e.query_bl(&vs[4], None, Some(0)).unwrap_err(), EpliError::BadDepth);
     }
 
     #[test]
     fn temporal_slice_pinned_to_past_root() {
-        let e = Epsl::default();
+        let e = Epli::default();
         let (old, mid, new) = (h("old"), h("mid"), h("new"));
         e.insert(&[old], &[mid]);
         let r0 = e.seal().root;
@@ -938,7 +936,7 @@ mod tests {
 
     #[test]
     fn cycles_terminate() {
-        let e = Epsl::default();
+        let e = Epli::default();
         let (a, b) = (h("cyc-a"), h("cyc-b"));
         e.insert(&[a], &[b]);
         e.insert(&[b], &[a]);
@@ -948,8 +946,8 @@ mod tests {
         assert!(res.proof.unwrap().verify(&root));
     }
 
-    fn tamper_base() -> (Epsl, [VertexHash; 4], VertexHash) {
-        let e = Epsl::default();
+    fn tamper_base() -> (Epli, [VertexHash; 4], VertexHash) {
+        let e = Epli::default();
         let (a, b, c, x) = (h("ta"), h("tb"), h("tc"), h("unrelated"));
         e.insert(&[a], &[b]);
         e.insert(&[b], &[c]);
@@ -987,7 +985,7 @@ mod tests {
         assert!(!p.verify(&root));
         assert!(!good().verify(&h("another root")));
 
-        let e2 = Epsl::default();
+        let e2 = Epli::default();
         e2.insert(&[a, b], &[c]);
         let r2 = e2.seal().root;
         let mut p = e2.query_bl(&c, None, None).unwrap().proof.unwrap();
@@ -1025,7 +1023,7 @@ mod tests {
         use crate::workload::Rng;
         use std::collections::{HashMap as Map, HashSet as Set, VecDeque as Deque};
         let mut rng = Rng::new(20261118);
-        let e = Epsl::default();
+        let e = Epli::default();
         let mut pool: Vec<VertexHash> = (0..30).map(|i| h(&format!("base-{i}"))).collect();
         let mut edges: Vec<(VertexHash, VertexHash, u64)> = Vec::new();
         let mut have: Set<(VertexHash, VertexHash)> = Set::new();
@@ -1101,14 +1099,14 @@ mod tests {
 
     #[test]
     fn retention_window() {
-        let e = Epsl::new(EpslConfig { retain: Some(2) });
+        let e = Epli::new(EpliConfig { retain: Some(2) });
         let vs: Vec<_> = (0..5).map(|i| h(&format!("r{i}"))).collect();
         let mut roots = Vec::new();
         for i in 1..5 { e.insert(&[vs[i - 1]], &[vs[i]]); roots.push(e.seal().root); }
         assert_eq!(e.retained_epochs(), vec![2, 3]);
         assert!(e.query_bl(&vs[4], None, None).unwrap().proof.unwrap().verify(&roots[3]));
         assert!(e.query_ts(&vs[3], 2, None).unwrap().proof.unwrap().verify(&roots[2]));
-        assert_eq!(e.query_ts(&vs[1], 0, None).unwrap_err(), EpslError::NotRetained(0));
+        assert_eq!(e.query_ts(&vs[1], 0, None).unwrap_err(), EpliError::NotRetained(0));
         assert_eq!(e.get_epoch_root(0).unwrap().root, roots[0]);
         let r = e.query(&vs[1], QueryKind::Bl, Some(0), None, false).unwrap();
         assert_eq!(r.hashes, vec![vs[1], vs[0]]);

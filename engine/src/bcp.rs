@@ -1,23 +1,23 @@
-// src/bcp.rs — Branch Commit Protocol (paper Sect. 6, Algorithm 3)
+// src/bcp.rs — Branch Commit Protocol (paper: "The Branch Commit Protocol", Algorithm 3)
 //
 // Five phases per agent decision step:
 //   Phase 1 — Speculative write: ALL beta branches -> LineageStore only.
 //   Phase 2 — Policy scoring: winner = arg max Score(B, P).
-//   Phase 3 — The WINNING branch's events enter the EPSL (open epoch).
+//   Phase 3 — The WINNING branch's events enter the EPLI (open epoch).
 //   Phase 4 — Epoch batching: when the batch holds w events (or on flush),
 //             seal the epoch, publish its payload, commitRoot(root, e, data).
 //   Phase 5 — Prune the losers: one 96-byte PruneLog entry each, garbage
 //             collection of the vertices only they referenced.
 //
 // Indexing, batching and sealing run under one lock, and the epoch counter
-// belongs to the EPSL, so an event can never be tagged with an epoch that
+// belongs to the EPLI, so an event can never be tagged with an epoch that
 // has already been sealed.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::blob::{BlobPipeline, Event};
-use crate::epsl::Epsl;
+use crate::epli::Epli;
 use crate::merkle::{MerkleProof, MerkleTree};
 use crate::store::{BranchId, Epoch, LineageStore, Vertex, VertexHash, VertexType};
 use crate::{hash_pair, keccak256, sha256};
@@ -53,7 +53,7 @@ impl Branch {
 #[derive(Debug, Clone)]
 pub struct CommitResult {
     pub epoch:         Epoch,
-    pub root:          VertexHash,   // EPSL root anchored on-chain
+    pub root:          VertexHash,   // EPLI root anchored on-chain
     pub data_hash:     VertexHash,   // commitment to the epoch payload
     pub event_count:   u32,
     pub payload_bytes: usize,
@@ -137,7 +137,7 @@ impl InMemoryAnchor {
     }
 }
 
-// ── PruneLog — 96-byte records of discarded branches (paper Sect. 6.2) ────────
+// ── PruneLog — 96-byte records of discarded branches (paper: "Prune Log") ─────
 
 pub const PRUNE_ENTRY_BYTES: usize = 96;
 pub const PRUNE_BATCH_DEFAULT: usize = 4096;   // M
@@ -257,7 +257,7 @@ struct BcpState {
 }
 
 pub struct Bcp {
-    epsl:          Arc<Epsl>,
+    epli:          Arc<Epli>,
     store:         Arc<LineageStore>,
     blob:          Arc<BlobPipeline>,
     pub anchor:    Arc<InMemoryAnchor>,
@@ -267,11 +267,11 @@ pub struct Bcp {
 }
 
 impl Bcp {
-    pub fn new(epsl: Arc<Epsl>, store: Arc<LineageStore>,
+    pub fn new(epli: Arc<Epli>, store: Arc<LineageStore>,
                blob: Arc<BlobPipeline>, cfg: BcpConfig) -> Self {
         assert!(cfg.epoch_size >= 1, "epoch_size must be positive");
         let prune_batch = cfg.prune_batch;
-        Bcp { epsl, store, blob,
+        Bcp { epli, store, blob,
               anchor:    Arc::new(InMemoryAnchor::new()),
               prune_log: Arc::new(PruneLog::new(prune_batch)),
               cfg,
@@ -344,7 +344,7 @@ impl Bcp {
     fn insert_and_accumulate(&self, st: &mut BcpState, events: Vec<Event>) -> Option<CommitResult> {
         let mut commit = None;
         for (sources, targets) in events {
-            self.epsl.insert(&sources, &targets);
+            self.epli.insert(&sources, &targets);
             st.batch.push((sources, targets));
             if st.batch.len() >= self.cfg.epoch_size {
                 commit = Some(self.commit_locked(st));
@@ -362,7 +362,7 @@ impl Bcp {
 
     fn commit_locked(&self, st: &mut BcpState) -> CommitResult {
         let events = std::mem::take(&mut st.batch);
-        let er  = self.epsl.seal();                                    // I1
+        let er  = self.epli.seal();                                    // I1
         let sub = self.blob.submit(&er, &events);
         self.anchor.commit_root(er.root, er.epoch, sub.data_hash)
             .expect("anchor rejected the commit (Invariant I2 violated)");
@@ -404,7 +404,7 @@ impl Bcp {
                 let mut gone: Vec<VertexHash> = Vec::new();
                 for h in targets {
                     if let Some(v) = self.store.get_vertex(h) {
-                        if v.branch_mask & !loser_bit == 0 && !self.epsl.has_vertex(h) {
+                        if v.branch_mask & !loser_bit == 0 && !self.epli.has_vertex(h) {
                             self.store.remove_vertex(h);
                             gone.push(*h);
                         }
@@ -435,7 +435,7 @@ impl Bcp {
         (self.cfg.epoch_size as f64 - j).max(0.0) / self.cfg.arrival_hz + self.cfg.finality_s
     }
 
-    pub fn current_epoch(&self)    -> Epoch { self.epsl.current_epoch() }
+    pub fn current_epoch(&self)    -> Epoch { self.epli.current_epoch() }
     pub fn batch_fill(&self)       -> usize { self.state.lock().unwrap().batch.len() }
     pub fn committed_epochs(&self) -> usize { self.state.lock().unwrap().commits.len() }
     pub fn commits(&self) -> Vec<CommitResult> { self.state.lock().unwrap().commits.clone() }
@@ -450,35 +450,35 @@ impl Bcp {
 mod tests {
     use super::*;
     use crate::blob::{decode_blob, Codec};
-    use crate::epsl::EpslConfig;
+    use crate::epli::EpliConfig;
 
     fn h(s: &str) -> VertexHash { sha256(s.as_bytes()) }
 
-    fn make(epoch_size: usize, prune_batch: usize) -> (Arc<Epsl>, Arc<BlobPipeline>, Bcp) {
+    fn make(epoch_size: usize, prune_batch: usize) -> (Arc<Epli>, Arc<BlobPipeline>, Bcp) {
         let store = Arc::new(LineageStore::new());
-        let epsl  = Arc::new(Epsl::new(EpslConfig::default()));
+        let epli  = Arc::new(Epli::new(EpliConfig::default()));
         let blob  = Arc::new(BlobPipeline::with(Codec::Raw, true));
-        let bcp   = Bcp::new(Arc::clone(&epsl), store, Arc::clone(&blob),
+        let bcp   = Bcp::new(Arc::clone(&epli), store, Arc::clone(&blob),
                              BcpConfig { epoch_size, prune_batch, ..Default::default() });
-        (epsl, blob, bcp)
+        (epli, blob, bcp)
     }
 
     #[test]
     fn only_the_winner_is_indexed_losers_pruned() {
-        let (epsl, _, bcp) = make(512, 4096);
+        let (epli, _, bcp) = make(512, 4096);
         let (shared, win, lose) = (h("oracle-shared"), h("win"), h("lose"));
         let mut b1 = Branch::new(1, 0);
         let mut b2 = Branch::new(2, 0);
         b1.event_hashes = bcp.phase1_write(&[shared], &[win], 1);
         b2.event_hashes = bcp.phase1_write(&[shared], &[lose], 2);
-        assert_eq!(epsl.node_count(), 0);                     // Phase 1: store only
+        assert_eq!(epli.node_count(), 0);                     // Phase 1: store only
         assert_eq!(bcp.store().vertex_count(), 3);
         let mut branches = vec![b1, b2];
         let wid = Bcp::phase2_select_winner(&mut branches, |b| -(b.id as f64));
         assert_eq!(wid, 1);
         bcp.phase3_accumulate(&branches[0]);
-        assert_eq!(epsl.node_count(), 2);                     // shared + win
-        assert!(!epsl.has_vertex(&lose));
+        assert_eq!(epli.node_count(), 2);                     // shared + win
+        assert!(!epli.has_vertex(&lose));
         bcp.phase5_prune(&mut branches, wid);
         assert_eq!(bcp.total_pruned(), 1);
         assert!(bcp.prune_log.contains(&branches[1].branch_hash()));
@@ -489,14 +489,14 @@ mod tests {
 
     #[test]
     fn epoch_commits_when_full_or_flushed() {
-        let (epsl, _, bcp) = make(3, 4096);
+        let (epli, _, bcp) = make(3, 4096);
         let (a, b, c, d) = (h("a"), h("b"), h("c"), h("d"));
         assert!(bcp.write_direct(&[a], &[b], 0).1.is_none());
         assert!(bcp.write_direct(&[b], &[c], 0).1.is_none());
         let cm = bcp.write_direct(&[c], &[d], 0).1.expect("epoch seals at w = 3");
         assert_eq!((cm.epoch, cm.event_count, cm.blobs), (0, 3, 1));
         assert_eq!(bcp.anchor.epoch_root(0), Some(cm.root));                      // I1
-        assert_eq!(epsl.get_epoch_root(0).unwrap().root, cm.root);
+        assert_eq!(epli.get_epoch_root(0).unwrap().root, cm.root);
         assert_eq!(bcp.anchor.epoch_data_hash(0), Some(cm.data_hash));
         assert!(bcp.flush_epoch().is_none());
         bcp.write_direct(&[d], &[h("e")], 0);
@@ -596,7 +596,7 @@ mod tests {
                              &[h(&format!("out{i}"))], 0);
         }
         bcp.flush_epoch();
-        let rebuilt = Epsl::default();
+        let rebuilt = Epli::default();
         for cm in bcp.commits() {
             let (e, root, events) = decode_blob(&blob.payload(cm.epoch).unwrap()).unwrap();
             assert_eq!((e, root), (cm.epoch, cm.root));

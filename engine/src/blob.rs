@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::Mutex;
 
-use crate::epsl::EpochRoot;
+use crate::epli::EpochRoot;
 use crate::sha256;
 use crate::store::{Epoch, VertexHash};
 

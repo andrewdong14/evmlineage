@@ -13,17 +13,16 @@ the paper uses.
 
 ## 1. What revision 0.2 changed
 
-### Index (EPSL)
+### Index (EPLI)
 
 | First version | Now | Why |
 |---|---|---|
-| No skip pointers. A level was stored per node but never used; each seal rebuilt one flat Merkle tree over all vertices and kept a full tree per sealed epoch. | A persistent authenticated skip list keyed by vertex hash (`engine/src/skiplist.rs`, `_SlNode` in Python). Sealing copies the search paths of the touched records; versions share everything else. | Sealing was O(n) hashes per epoch and O(n) memory per retained epoch. It is now O(log n) per touched record. `bench index` measures both. |
-| Level = trailing zeros of the first four bytes of the hash. | Level = trailing zero bits of the whole hash (its low-order end), capped at 31. | The list is ordered by hash. High-order bits give neighbouring keys equal levels, which degenerates the list into long runs. |
+| No authenticated index structure that survived an update: each seal rebuilt one flat Merkle tree over all vertices and kept a full tree per sealed epoch. | A persistent binary Merkle Patricia trie keyed by vertex hash (`engine/src/trie.rs`, `_TrieNode` in Python), with sorted-pair branch labels. Sealing copies the search paths of the touched records; versions share everything else. An intermediate version used an authenticated skip list; `bench trie` compares the two, and the trie has shorter paths at the same sealing time, so the skip list is now only a baseline (`engine/src/skiplist.rs`). | Sealing was O(n) hashes per epoch and O(n) memory per retained epoch. It is now O(log n) per touched record. `bench index` measures both. |
 | Record digest hashed the complete parent and child lists. | Each list is a hash chain with one link per epoch in which it grew; the record digest covers the two chain heads. | Appending costs O(new edges) whatever the degree; the head as of a past epoch is a prefix; a proof for one direction carries the other direction as one hash. |
 | `verify_query` checked membership and closure, but not that every returned record is reachable from the origin. A prover could pad an answer with unrelated committed records. | The verifier recomputes the traversal from the supplied records: a reachable vertex without a record and a record that is never reached both fail. | Answers are now exact (nothing withheld, nothing added) for both directions. |
 | Queries on an unsealed epoch returned a proof against a root that was never anchored. | Queries are pinned to sealed epochs. `pending=True` gives a fresh answer without a proof. | A proof is only meaningful against an anchored root. |
 | — | Depth-bounded queries (`max_depth`), `membership()`, a canonical wire format for proofs, a retention window (`retain`). | Needed for the evaluation and for the on-chain checks. |
-| Rust: the epoch counter lived in the BCP and could be read before a seal and used after it. | The EPSL owns the epoch; indexing, batching and sealing run under one lock. | An event could be tagged with an epoch that was already sealed. |
+| Rust: the epoch counter lived in the BCP and could be read before a seal and used after it. | The EPLI owns the epoch; indexing, batching and sealing run under one lock. | An event could be tagged with an epoch that was already sealed. |
 | Python duplicated an unpaired Merkle node, Rust promoted it, so the two computed different roots. | Both promote. `testvectors/conformance.json` is written by Python, reproduced by Rust and verified by the contract tests. | "Identical in all three layers" is now tested. |
 
 ### Contract
@@ -52,7 +51,7 @@ the paper uses.
 | Branch masks use `branch_id mod 64`; a pruned branch could delete a vertex that a committed event with a colliding id had written. | Vertices that are in the index are never collected. | — |
 | After `PruneLog.flush`, the next batch overlapped the flushed entries. | Batches are explicit ranges. | — |
 | AE-TPCC drew inputs and outputs from disjoint pools: a bipartite graph of depth one. | Rows are versioned: a write creates a new item, a read references the current version, so outputs feed later inputs. | The graph had no lineage beyond one hop. |
-| `drain_buffer`, per-node branch lists and `put_epsl_raw` were never used. | Removed. | — |
+| `drain_buffer`, per-node branch lists and `put_epli_raw` were never used. | Removed. | — |
 
 ---
 
@@ -92,7 +91,7 @@ describes them as limitations.
 | Earlier draft | Status |
 |---|---|
 | RocksDB with three column families, a three-node Raft group, Tokio/Tonic gRPC, 100 ms insert batching | Not in this repository. The paper now describes the in-memory prototype. |
-| Baselines Full-replay (`debug_traceBlock`), LineageChain+, CentralDB (PostgreSQL) | Not in this repository. Replaced by baselines that are: full on-chain storage and per-event anchoring (gas), flat Merkle rebuild (sealing), payload replay and unauthenticated traversal (queries). |
+| Baselines Full-replay (`debug_traceBlock`), LineageChain+, CentralDB (PostgreSQL) | Not in this repository. Replaced by baselines that are: full on-chain storage and per-event anchoring (gas), flat Merkle rebuild and an authenticated skip list (sealing and path length; `engine/src/skiplist.rs`, `bench trie`), payload replay and unauthenticated traversal (queries). |
 | Results at 10^7 events on a three-instance cluster, 100–200 concurrent agents | Replaced by measurements up to 10^6 events on the machine named in `results/README.md`. |
 | Node hashes that cover the ancestor subgraph, O(β log n) proof overhead | The index authenticates each record separately; a proof has one membership path per expanded record, O(\|R\| log n) hashes. |
 | 2,900 gas per event and a 1.48 M gas commit on L1; 180 gas per event on Arbitrum | One commit costs about 105,000 gas whatever the epoch size (205 gas per event at w = 512). Nothing was measured on Arbitrum. |

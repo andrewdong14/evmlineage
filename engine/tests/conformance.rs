@@ -3,8 +3,8 @@
 // (python3 agent/evm_lineage.py --vectors testvectors/conformance.json).
 
 use lineage_engine::{
-    decode_blob, encode_blob, sentinel_leaf, sha256, skip_level, verify_query, Codec, Epsl,
-    MerkleTree, QueryKind, QueryProof, VertexHash, L_MAX,
+    decode_blob, empty_root, encode_blob, sha256, verify_query, Codec, Epli,
+    MerkleTree, QueryKind, QueryProof, VertexHash,
 };
 use serde_json::Value;
 
@@ -19,26 +19,22 @@ fn load() -> Value {
 }
 
 #[test]
-fn constants_and_levels() {
+fn constants() {
     let v = load();
-    assert_eq!(v["format"], 2);
-    assert_eq!(hx(&v["sentinel_leaf"]), sentinel_leaf());
-    assert_eq!(v["l_max"].as_u64().unwrap(), L_MAX as u64);
-    for l in v["levels"].as_array().unwrap() {
-        assert_eq!(skip_level(&hx(&l["h"])) as u64, l["level"].as_u64().unwrap());
-    }
+    assert_eq!(v["format"], 3);
+    assert_eq!(hx(&v["empty_root"]), empty_root());
 }
 
 #[test]
 fn roots_proofs_and_queries_match_python() {
     let v = load();
-    let epsl = Epsl::default();
+    let epli = Epli::default();
     let mut roots = Vec::new();
     for ep in v["epochs"].as_array().unwrap() {
         for ev in ep["events"].as_array().unwrap() {
-            epsl.insert(&hxs(&ev["s"]), &hxs(&ev["t"]));
+            epli.insert(&hxs(&ev["s"]), &hxs(&ev["t"]));
         }
-        let er = epsl.seal();
+        let er = epli.seal();
         assert_eq!(er.epoch, ep["epoch"].as_u64().unwrap());
         assert_eq!(er.root, hx(&ep["root"]), "root of epoch {}", er.epoch);
         assert_eq!(er.new_vertices as u64, ep["new_vertices"].as_u64().unwrap());
@@ -47,7 +43,7 @@ fn roots_proofs_and_queries_match_python() {
     }
     for m in v["membership"].as_array().unwrap() {
         let e = m["epoch"].as_u64().unwrap();
-        let mp = epsl.membership(&hx(&m["h"]), Some(e)).expect("vertex exists");
+        let mp = epli.membership(&hx(&m["h"]), Some(e)).expect("vertex exists");
         assert_eq!(mp.digest, hx(&m["digest"]));
         assert_eq!(mp.leaf, hx(&m["leaf"]));
         assert_eq!(mp.path, hxs(&m["path"]));
@@ -58,7 +54,7 @@ fn roots_proofs_and_queries_match_python() {
         let kind = QueryKind::parse(q["kind"].as_str().unwrap()).unwrap();
         let e = q["epoch"].as_u64().unwrap();
         let depth = q["max_depth"].as_u64().map(|d| d as u32);
-        let res = epsl.query(&hx(&q["origin"]), kind, Some(e), depth, true).unwrap();
+        let res = epli.query(&hx(&q["origin"]), kind, Some(e), depth, true).unwrap();
         assert_eq!(res.hashes, hxs(&q["result"]));
         let proof = res.proof.unwrap();
         let want = hex::decode(q["proof"].as_str().unwrap()).unwrap();

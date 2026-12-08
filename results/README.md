@@ -14,7 +14,9 @@ RUNS=3 scripts/reproduce.sh
 | `index.json` | `bench index --events 1000000 --replay-max 0` | Index scaling at seven sizes: sealing time, hashes, flat-rebuild baseline, memory, and for seven query shapes the result size, proof generation, verification, proof size and unauthenticated traversal. With `RUNS=3` this is the last of the three runs |
 | `index_run1.json` … `index_run3.json` | the same command, once per run | Every repetition of the index run. Only the sealing time at the largest size is read from them, for the run-to-run spread |
 | `index_replay.json` | `bench index --events 300032 --replay-max 300032` | A shorter run of the same event stream that keeps the epoch payloads, with the replay baseline (answering a query from the payloads). Only the `replay_bl2_ms_median` values are used from this file |
-| `retain.json` | `bench retain --events 100000` | Skip-list nodes alive for retention windows of 1 to 32 versions |
+| `trie.json` | `bench trie --events 1000000` | Membership-structure comparison: every seal's leaf writes applied to the index's Merkle Patricia trie and to an authenticated skip list; time, hashes, new nodes, path length |
+| `sensitivity.json` | `bench sensitivity --events 100000` | One workload or system parameter varied at a time (warehouses, transactions per agent step, epoch size): graph shape and unit costs of sealing and of a two-hop query |
+| `retain.json` | `bench retain --events 100000` | Trie nodes alive for retention windows of 1 to 32 versions |
 | `write.json` | `bench write --tx 200000` | Full Branch Commit Protocol with the speculative store, for 1, 2, 4 and 8 branches per decision step |
 | `payload.json` | `bench payload --tx 200000` | Epoch payload size per event for six epoch sizes, with and without DEFLATE |
 | `hash.json` | `bench hash` | keccak pair-hash throughput of the machine |

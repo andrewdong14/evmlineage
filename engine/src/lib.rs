@@ -6,18 +6,19 @@
 pub mod merkle;
 pub mod skiplist;
 pub mod store;
-pub mod epsl;
+pub mod epli;
 pub mod blob;
 pub mod bcp;
 pub mod config;
 pub mod workload;
 pub mod baseline;
+pub mod trie;
 
 pub use store::{LineageStore, Vertex, VertexHash, Epoch, BranchId};
 pub use merkle::{MerkleTree, MerkleProof};
-pub use epsl::{Epsl, EpslConfig, EpochRoot, MembershipProof, ProofEntry, QueryProof,
+pub use epli::{Epli, EpliConfig, EpochRoot, MembershipProof, ProofEntry, QueryProof,
                QueryKind, QueryResult, verify_query, chain_link, record_digest,
-               node_leaf, skip_level, sentinel_leaf, L_MAX};
+               node_leaf, empty_root};
 pub use bcp::{Bcp, BcpConfig, Branch, CommitResult, InMemoryAnchor,
               PruneLog, PruneLogEntry, PRUNE_ENTRY_BYTES};
 pub use blob::{BlobPipeline, Event, encode_blob, decode_blob, encode_events,

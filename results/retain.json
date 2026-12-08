@@ -1,5 +1,5 @@
 {
-  "node_bytes": 144,
+  "node_bytes": 88,
   "params": {
     "events": 100000,
     "seed": 42,
@@ -9,55 +9,55 @@
     {
       "epochs": 196,
       "events": 100000,
+      "index_live_nodes": 1566531,
       "retain": 1,
-      "rss_bytes": 423370752,
-      "seal_ms_mean": 75.055,
-      "skip_live_nodes": 1566538,
+      "rss_bytes": 341323776,
+      "seal_ms_mean": 72.031,
       "vertices": 783266
     },
     {
       "epochs": 196,
       "events": 100000,
+      "index_live_nodes": 1582870,
       "retain": 2,
-      "rss_bytes": 481067008,
-      "seal_ms_mean": 81.231,
-      "skip_live_nodes": 1596582,
+      "rss_bytes": 384675840,
+      "seal_ms_mean": 69.495,
       "vertices": 783266
     },
     {
       "epochs": 196,
       "events": 100000,
+      "index_live_nodes": 1671655,
       "retain": 4,
-      "rss_bytes": 481067008,
-      "seal_ms_mean": 83.867,
-      "skip_live_nodes": 1755325,
+      "rss_bytes": 389697536,
+      "seal_ms_mean": 70.783,
       "vertices": 783266
     },
     {
       "epochs": 196,
       "events": 100000,
+      "index_live_nodes": 1848910,
       "retain": 8,
-      "rss_bytes": 548306944,
-      "seal_ms_mean": 69.555,
-      "skip_live_nodes": 2073447,
+      "rss_bytes": 389697536,
+      "seal_ms_mean": 70.106,
       "vertices": 783266
     },
     {
       "epochs": 196,
       "events": 100000,
+      "index_live_nodes": 2202273,
       "retain": 16,
-      "rss_bytes": 594399232,
-      "seal_ms_mean": 70.306,
-      "skip_live_nodes": 2706088,
+      "rss_bytes": 404996096,
+      "seal_ms_mean": 68.874,
       "vertices": 783266
     },
     {
       "epochs": 196,
       "events": 100000,
+      "index_live_nodes": 2894912,
       "retain": 32,
-      "rss_bytes": 773226496,
-      "seal_ms_mean": 75.682,
-      "skip_live_nodes": 3948381,
+      "rss_bytes": 485457920,
+      "seal_ms_mean": 62.833,
       "vertices": 783266
     }
   ]

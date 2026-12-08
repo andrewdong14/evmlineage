@@ -2,7 +2,7 @@
 //
 //   bench index   [--events N] [--w W] [--retain K] [--queries Q] [--seed S]
 //                 [--checkpoints a,b,c] [--replay-max N] [--out DIR]
-//       Drives the committed AE-TPCC stream through the EPSL and, at each
+//       Drives the committed AE-TPCC stream through the EPLI and, at each
 //       checkpoint, records seal cost, memory, query / proof / verify cost,
 //       the flat-rebuild baseline and (up to --replay-max events) the
 //       replay baseline. Writes index.json and membership_fixture.json.
@@ -22,6 +22,19 @@
 //   bench retain  [--events N] [--retains 1,2,4,...] [--out DIR]
 //       Memory cost of keeping K sealed versions readable. Writes retain.json.
 //
+//   bench trie    [--events N] [--w W] [--retain K] [--checkpoints a,b,c] [--out DIR]
+//       Membership-structure baseline: every seal's leaf writes go to the
+//       EPLI's skip list and, identically, to a persistent Merkle Patricia
+//       trie (src/trie.rs). Records time, hashes, new nodes, path length
+//       and memory of both. Writes trie.json.
+//
+//   bench sensitivity [--events N] [--out DIR]
+//       Varies one workload or system parameter at a time (warehouses,
+//       transactions per agent step, epoch size) and records, per setting,
+//       the shape of the lineage graph and the unit costs of the index:
+//       hashes and time per touched record, path length, time and proof
+//       bytes per expanded record. Writes sensitivity.json.
+//
 //   bench fixture [--warmup N] [--count N] [--out DIR]
 //       Sample of committed events for the on-chain gas baselines.
 //
@@ -37,8 +50,8 @@ use std::time::Instant;
 
 use lineage_engine::baseline::{flat_rebuild, replay_query};
 use lineage_engine::blob::{encode_blob, encode_events, raw_event_bytes, Codec, Event};
-use lineage_engine::epsl::{Epsl, EpslConfig, QueryKind};
-use lineage_engine::skiplist::live_nodes;
+use lineage_engine::epli::{Epli, EpliConfig, QueryKind};
+use lineage_engine::trie::live_nodes;
 use lineage_engine::workload::{AeTpcc, WlEvent, WorkloadConfig};
 use lineage_engine::{
     blobs_needed, hash_pair, keccak_calls, sha256, verify_query, Bcp, BcpConfig, BlobPipeline,
@@ -116,8 +129,10 @@ struct Committed {
 
 impl Committed {
     fn new(seed: u64) -> Self {
-        Committed { gen: AeTpcc::new(WorkloadConfig { seed, beta: 1, ..Default::default() }),
-                    tx_since_step: 0, tx_total: 0, steps_total: 0 }
+        Self::with(WorkloadConfig { seed, beta: 1, ..Default::default() })
+    }
+    fn with(cfg: WorkloadConfig) -> Self {
+        Committed { gen: AeTpcc::new(cfg), tx_since_step: 0, tx_total: 0, steps_total: 0 }
     }
     fn next(&mut self) -> WlEvent {
         if self.tx_since_step == self.gen.config().tx_per_step {
@@ -148,13 +163,13 @@ const QUERIES: [QuerySpec; 7] = [
     QuerySpec { label: "BL-4", kind: QueryKind::Bl, depth: Some(4), old: false },
 ];
 
-fn run_queries(epsl: &Epsl, spec: &QuerySpec, origins: &[VertexHash], pinned: u64,
+fn run_queries(epli: &Epli, spec: &QuerySpec, origins: &[VertexHash], pinned: u64,
                root: &VertexHash) -> Value {
     let (mut t_prove, mut t_verify, mut t_plain) = (Vec::new(), Vec::new(), Vec::new());
     let (mut size, mut bytes, mut entries, mut path_len) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for o in origins {
         let t0 = Instant::now();
-        let res = epsl.query(o, spec.kind, Some(pinned), spec.depth, true).expect("sealed epoch");
+        let res = epli.query(o, spec.kind, Some(pinned), spec.depth, true).expect("sealed epoch");
         let dt_prove = t0.elapsed().as_secs_f64() * 1e3;
         let proof = match res.proof { Some(p) => p, None => continue };   // origin younger than the pinned epoch
         let t0 = Instant::now();
@@ -162,7 +177,7 @@ fn run_queries(epsl: &Epsl, spec: &QuerySpec, origins: &[VertexHash], pinned: u6
         let dt_verify = t0.elapsed().as_secs_f64() * 1e3;
         assert_eq!(ok.as_ref(), Some(&res.hashes), "proof must verify against the sealed root");
         let t0 = Instant::now();
-        let plain = epsl.query(o, spec.kind, Some(pinned), spec.depth, false).unwrap();
+        let plain = epli.query(o, spec.kind, Some(pinned), spec.depth, false).unwrap();
         let dt_plain = t0.elapsed().as_secs_f64() * 1e3;
         assert_eq!(plain.hashes.len(), res.hashes.len());
         t_prove.push(dt_prove); t_verify.push(dt_verify); t_plain.push(dt_plain);
@@ -205,7 +220,7 @@ fn bench_index(args: &[String]) {
     checkpoints.retain(|c| *c <= n_events);
     if checkpoints.last() != Some(&n_events) { checkpoints.push(n_events); }
 
-    let epsl = Epsl::new(EpslConfig { retain: Some(retain) });
+    let epli = Epli::new(EpliConfig { retain: Some(retain) });
     let mut stream = Committed::new(seed);
     let mut recent: VecDeque<WlEvent> = VecDeque::new();       // origins for queries
     let mut payloads: Vec<Vec<u8>> = Vec::new();               // for the replay baseline
@@ -226,11 +241,11 @@ fn bench_index(args: &[String]) {
         let batch: Vec<WlEvent> = (0..w.min((n_events - committed) as usize))
             .map(|_| stream.next()).collect();
         let t0 = Instant::now();
-        for ev in &batch { epsl.insert(&ev.sources, &ev.targets); }
+        for ev in &batch { epli.insert(&ev.sources, &ev.targets); }
         insert_s += t0.elapsed().as_secs_f64();
         let (k0, n0) = (keccak_calls(), live_nodes());
         let t0 = Instant::now();
-        let er = epsl.seal();
+        let er = epli.seal();
         let dt = t0.elapsed().as_secs_f64();
         seal_s += dt;
         seal_ms.push(dt * 1e3);
@@ -250,13 +265,13 @@ fn bench_index(args: &[String]) {
         if next_cp < checkpoints.len() && committed >= checkpoints[next_cp] {
             next_cp += 1;
             let latest = er.epoch;
-            let vertices = epsl.node_count();
+            let vertices = epli.node_count();
             let tail = |v: &Vec<f64>| -> Vec<f64> { v[v.len().saturating_sub(50)..].to_vec() };
             let s_ms = sorted(tail(&seal_ms));
 
             // Flat-rebuild baseline: one Merkle tree over all current leaves.
             // (Vertex hashes stand in for the leaves: the cost depends on n only.)
-            let mut leaves: Vec<VertexHash> = (0..vertices).map(|i| epsl.vertex_at(i).unwrap()).collect();
+            let mut leaves: Vec<VertexHash> = (0..vertices).map(|i| epli.vertex_at(i).unwrap()).collect();
             let mut flat_ms = Vec::new();
             let mut flat_bytes = 0usize;
             let mut flat_depth = 0usize;
@@ -281,10 +296,10 @@ fn bench_index(args: &[String]) {
                 let e = evs[pick.below(evs.len() as u64) as usize];
                 fi_origins.push(e.sources[pick.below(e.sources.len() as u64) as usize]);
             }
-            let retained = epsl.retained_epochs();
+            let retained = epli.retained_epochs();
             let oldest = retained[0];
-            let root_latest = epsl.get_epoch_root(latest).unwrap().root;
-            let root_oldest = epsl.get_epoch_root(oldest).unwrap().root;
+            let root_latest = epli.get_epoch_root(latest).unwrap().root;
+            let root_oldest = epli.get_epoch_root(oldest).unwrap().root;
             let mut qres = Vec::new();
             for spec in &QUERIES {
                 let (origins, pinned, root) = match (spec.kind, spec.old) {
@@ -292,13 +307,13 @@ fn bench_index(args: &[String]) {
                     (_, true)          => (&fi_origins, oldest, &root_oldest),
                     _                  => (&bl_origins, latest, &root_latest),
                 };
-                qres.push(run_queries(&epsl, spec, origins, pinned, root));
+                qres.push(run_queries(&epli, spec, origins, pinned, root));
             }
 
             // Membership proofs for the on-chain gas measurement.
             let mut plen = Vec::new();
             for (j, o) in bl_origins.iter().take(64).enumerate() {
-                let mp = epsl.membership(o, Some(latest)).expect("recent vertex");
+                let mp = epli.membership(o, Some(latest)).expect("recent vertex");
                 assert!(mp.verify(&root_latest));
                 plen.push(mp.path.len() as f64);
                 if j < 8 {
@@ -318,14 +333,14 @@ fn bench_index(args: &[String]) {
                     let t0 = Instant::now();
                     let got = replay_query(&payloads, o, false, latest, Some(2)).unwrap();
                     replay_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-                    let want = epsl.query(o, QueryKind::Bl, Some(latest), Some(2), false).unwrap();
+                    let want = epli.query(o, QueryKind::Bl, Some(latest), Some(2), false).unwrap();
                     assert_eq!(got.len(), want.hashes.len(), "replay and index agree");
                 }
             }
 
             let rec = json!({
                 "events": committed, "tx": stream.tx_total, "agent_steps": stream.steps_total,
-                "epochs": latest + 1, "vertices": vertices, "edges": epsl.edge_count(),
+                "epochs": latest + 1, "vertices": vertices, "edges": epli.edge_count(),
                 "insert_us_per_event": r3(insert_s * 1e6 / committed as f64),
                 "seal_us_per_event": r3(seal_s * 1e6 / committed as f64),
                 "index_events_per_s": r3(committed as f64 / (insert_s + seal_s)),
@@ -336,11 +351,11 @@ fn bench_index(args: &[String]) {
                 "seal_new_nodes_mean": r3(mean(&tail(&seal_new_nodes))),
                 "flat_rebuild_ms_median": r3(pct(&sorted(flat_ms), 50.0)),
                 "flat_tree_bytes": flat_bytes, "flat_path_len": flat_depth,
-                "skip_path_len_mean": r3(mean(&plen)),
-                "skip_path_len_max": plen.iter().cloned().fold(0.0, f64::max),
-                "skip_live_nodes": live_nodes(),
+                "path_len_mean": r3(mean(&plen)),
+                "path_len_max": plen.iter().cloned().fold(0.0, f64::max),
+                "index_live_nodes": live_nodes(),
                 "retained_versions": retained.len(),
-                "graph_heap_bytes": epsl.graph_heap_bytes(),
+                "graph_heap_bytes": epli.graph_heap_bytes(),
                 "rss_bytes": rss_bytes(),
                 "replay_bl2_ms_median": if replay_ms.is_empty() { Value::Null }
                                         else { json!(r3(pct(&sorted(replay_ms), 50.0))) },
@@ -372,9 +387,9 @@ fn bench_write(args: &[String]) {
     let mut rows = Vec::new();
     for &beta in &betas {
         let store = Arc::new(LineageStore::new());
-        let epsl  = Arc::new(Epsl::new(EpslConfig { retain: Some(8) }));
+        let epli  = Arc::new(Epli::new(EpliConfig { retain: Some(8) }));
         let blob  = Arc::new(BlobPipeline::new_dry());
-        let bcp   = Bcp::new(Arc::clone(&epsl), Arc::clone(&store), Arc::clone(&blob),
+        let bcp   = Bcp::new(Arc::clone(&epli), Arc::clone(&store), Arc::clone(&blob),
                              BcpConfig { epoch_size: w, ..Default::default() });
         let mut gen = AeTpcc::new(WorkloadConfig { seed, beta: beta as usize, ..Default::default() });
         let tx_per_step = gen.config().tx_per_step;
@@ -429,7 +444,7 @@ fn bench_write(args: &[String]) {
             "prune_roots": bcp.prune_log.anchored_roots().len(),
             "payload_bytes_per_event": r3(bytes as f64 / events as f64),
             "raw_bytes_per_event": r3(raw as f64 / events as f64),
-            "index_vertices": epsl.node_count(), "store_vertices": store.vertex_count(),
+            "index_vertices": epli.node_count(), "store_vertices": store.vertex_count(),
             "rss_bytes": rss_bytes(),
         }));
         eprintln!("beta={beta}: {:.0} committed events/s", events as f64 / wall);
@@ -512,6 +527,194 @@ fn bench_payload(args: &[String]) {
 /// Cost of keeping sealed versions readable: the same run with different
 /// retention windows; the difference in live skip-list nodes is the price
 /// of the extra versions.
+// ── sensitivity: do the unit costs depend on the workload? ───────────────────
+
+fn bench_sensitivity(args: &[String]) {
+    let n_events = arg_u64(args, "--events", 100_000);
+    let seed     = arg_u64(args, "--seed", 42);
+    let out      = arg(args, "--out").unwrap_or_else(|| "results".into());
+    // (parameter, value, warehouses, tx per agent step, epoch size)
+    let base = (10u64, 10u64, 512usize);
+    let mut settings: Vec<(&str, u64, u64, u64, usize)> = vec![("default", 0, base.0, base.1, base.2)];
+    for v in [1u64, 100] { settings.push(("warehouses", v, v, base.1, base.2)); }
+    for v in [1u64, 100] { settings.push(("tx_per_step", v, base.0, v, base.2)); }
+    for v in [128u64, 2048] { settings.push(("w", v, base.0, base.1, v as usize)); }
+    let spec = &QUERIES[1];                                   // BL-2
+    let mut rows = Vec::new();
+    for (param, value, warehouses, tx_per_step, w) in settings {
+        let epli = Epli::new(EpliConfig { retain: Some(8) });
+        let mut stream = Committed::with(WorkloadConfig { seed, beta: 1, warehouses, tx_per_step,
+                                                          ..Default::default() });
+        let mut recent: VecDeque<WlEvent> = VecDeque::new();
+        let (mut ms, mut hashes, mut touched) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut committed, mut agent_events, mut last_epoch) = (0u64, 0u64, 0u64);
+        while committed < n_events {
+            let batch: Vec<WlEvent> = (0..w.min((n_events - committed) as usize))
+                .map(|_| { let s0 = stream.steps_total; let e = stream.next();
+                           agent_events += stream.steps_total - s0; e }).collect();
+            for ev in &batch { epli.insert(&ev.sources, &ev.targets); }
+            let (er, trace) = epli.seal_traced(None);
+            ms.push(trace.ns as f64 / 1e6);
+            hashes.push(trace.hashes as f64);
+            touched.push(er.touched as f64);
+            last_epoch = er.epoch;
+            committed += batch.len() as u64;
+            for ev in batch { recent.push_back(ev); }
+            while recent.len() > 2048 { recent.pop_front(); }
+        }
+        let mut pick = lineage_engine::workload::Rng::new(seed ^ 0xABCD);
+        let evs: Vec<&WlEvent> = recent.iter().collect();
+        let origins: Vec<VertexHash> = (0..300).map(|_| {
+            let e = evs[pick.below(evs.len() as u64) as usize];
+            e.targets[pick.below(e.targets.len() as u64) as usize]
+        }).collect();
+        let root = epli.get_epoch_root(last_epoch).unwrap().root;
+        let q = run_queries(&epli, spec, &origins, last_epoch, &root);
+        let tail = |v: &Vec<f64>| -> Vec<f64> { v[v.len().saturating_sub(50)..].to_vec() };
+        let (t_ms, t_h, t_t) = (mean(&tail(&ms)), mean(&tail(&hashes)), mean(&tail(&touched)));
+        let expanded = q["expanded_mean"].as_f64().unwrap().max(1.0);
+        let vertices = epli.node_count();
+        let row = json!({
+            "param": param, "value": value, "warehouses": warehouses, "tx_per_step": tx_per_step, "w": w,
+            "events": committed, "agent_event_share": r3(agent_events as f64 / committed as f64),
+            "vertices": vertices, "edges": epli.edge_count(),
+            "vertices_per_event": r3(vertices as f64 / committed as f64),
+            "edges_per_event": r3(epli.edge_count() as f64 / committed as f64),
+            "touched_per_event": r3(t_t / w as f64),
+            "hashes_per_touched": r3(t_h / t_t),
+            "us_per_touched": r3(t_ms * 1e3 / t_t),
+            "path_len_mean": q["path_len_mean"],
+            "bl2_result_median": q["result_size_median"],
+            "bl2_prove_us_per_expanded": r3(q["prove_ms_mean"].as_f64().unwrap() * 1e3 / expanded),
+            "bl2_verify_us_per_expanded": r3(q["verify_ms_mean"].as_f64().unwrap() * 1e3 / expanded),
+            "bl2_proof_bytes_per_expanded": r3(q["proof_bytes_mean"].as_f64().unwrap() / expanded),
+        });
+        eprintln!("{param}={value}: {} vertices, {:.1} hashes and {:.1} us per touched record",
+                  vertices, t_h / t_t, t_ms * 1e3 / t_t);
+        rows.push(row);
+    }
+    write_json(&out, "sensitivity.json", &json!({
+        "machine": machine(), "params": { "events": n_events, "seed": seed, "retain": 8, "query": "BL-2" },
+        "rows": rows,
+    }));
+}
+
+// ── trie: the skip list against a Merkle Patricia trie ───────────────────────
+
+fn bench_trie(args: &[String]) {
+    use lineage_engine::skiplist::{self, skip_level, SlNode};
+    use lineage_engine::trie;
+    let n_events = arg_u64(args, "--events", 100_000);
+    let w        = arg_u64(args, "--w", 512) as usize;
+    let retain   = arg_u64(args, "--retain", 8) as usize;
+    let seed     = arg_u64(args, "--seed", 42);
+    let out      = arg(args, "--out").unwrap_or_else(|| "results".into());
+    let mut checkpoints = arg_list(args, "--checkpoints",
+        &[1_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000]);
+    checkpoints.retain(|c| *c <= n_events);
+    if checkpoints.last() != Some(&n_events) { checkpoints.push(n_events); }
+
+    let epli = Epli::new(EpliConfig { retain: Some(retain) });
+    let mut stream = Committed::new(seed);
+    let mut recent: VecDeque<VertexHash> = VecDeque::new();
+    let mut sroot: skiplist::Link = skiplist::new_list();
+    let mut sversions: VecDeque<skiplist::Link> = VecDeque::new();
+    let (mut sl_ms, mut sl_hashes, mut sl_nodes) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut tr_ms, mut tr_hashes, mut tr_nodes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut touched: Vec<f64> = Vec::new();
+    let mut ups: Vec<(VertexHash, VertexHash, bool)> = Vec::new();
+    let mut committed = 0u64;
+    let mut records: Vec<Value> = Vec::new();
+    let mut next_cp = 0usize;
+    let mut pick = lineage_engine::workload::Rng::new(seed ^ 0xABCD);
+
+    while committed < n_events {
+        let batch: Vec<WlEvent> = (0..w.min((n_events - committed) as usize))
+            .map(|_| stream.next()).collect();
+        for ev in &batch { epli.insert(&ev.sources, &ev.targets); }
+        ups.clear();
+        let (er, trace) = epli.seal_traced(Some(&mut ups));
+        tr_ms.push(trace.ns as f64 / 1e6);
+        tr_hashes.push(trace.hashes as f64);
+        tr_nodes.push(trace.new_nodes as f64);
+        touched.push(ups.len() as f64);
+
+        // The same writes, in the same order, into the skip list; the
+        // previous version stays referenced, as in the trie.
+        let (k0, n0) = (keccak_calls(), skiplist::live_nodes());
+        let t0 = Instant::now();
+        let mut next = sroot.clone();
+        for (key, leaf, fresh) in &ups {
+            if *fresh {
+                let lv = skip_level(key);
+                skiplist::grow(&mut next, lv);
+                skiplist::insert(&mut next, key, lv, leaf);
+            } else {
+                assert!(skiplist::update(&mut next, key, leaf));
+            }
+        }
+        let _label = next.label();
+        sl_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        sl_hashes.push((keccak_calls() - k0) as f64);
+        sl_nodes.push((skiplist::live_nodes() - n0) as f64);
+        sroot = next.clone();
+        sversions.push_back(next);
+        while sversions.len() > retain.max(1) { sversions.pop_front(); }
+
+        committed += batch.len() as u64;
+        for ev in &batch { for t in &ev.targets { recent.push_back(*t); } }
+        while recent.len() > 16 * w { recent.pop_front(); }
+
+        if next_cp < checkpoints.len() && committed >= checkpoints[next_cp] {
+            next_cp += 1;
+            let tail = |v: &Vec<f64>| -> Vec<f64> { v[v.len().saturating_sub(50)..].to_vec() };
+            let root_tr = epli.get_epoch_root(er.epoch).unwrap().root;
+            let root_sl = sroot.label();
+            let (mut sl_path, mut tr_path) = (Vec::new(), Vec::new());
+            for _ in 0..256 {
+                let key = recent[pick.below(recent.len() as u64) as usize];
+                let mp = epli.membership(&key, Some(er.epoch)).expect("recent vertex");
+                assert!(mp.verify(&root_tr));
+                tr_path.push(mp.path.len() as f64);
+                let mut sp = Vec::new();
+                assert!(skiplist::path(&sroot, &key, &mut sp), "same keys in the skip list");
+                assert_eq!(trie::fold(&mp.leaf, &sp), root_sl, "both structures hold the same leaf");
+                sl_path.push(sp.len() as f64);
+            }
+            let vertices = epli.node_count();
+            let rec = json!({
+                "events": committed, "epochs": er.epoch + 1, "vertices": vertices,
+                "touched_mean": r3(mean(&tail(&touched))),
+                "skip_ms_median": r3(pct(&sorted(tail(&sl_ms)), 50.0)),
+                "skip_ms_p99": r3(pct(&sorted(tail(&sl_ms)), 99.0)),
+                "skip_hashes_mean": r3(mean(&tail(&sl_hashes))),
+                "skip_new_nodes_mean": r3(mean(&tail(&sl_nodes))),
+                "skip_path_len_mean": r3(mean(&sl_path)),
+                "skip_path_len_max": sl_path.iter().cloned().fold(0.0, f64::max),
+                "skip_live_nodes": skiplist::live_nodes(),
+                "trie_ms_median": r3(pct(&sorted(tail(&tr_ms)), 50.0)),
+                "trie_ms_p99": r3(pct(&sorted(tail(&tr_ms)), 99.0)),
+                "trie_hashes_mean": r3(mean(&tail(&tr_hashes))),
+                "trie_new_nodes_mean": r3(mean(&tail(&tr_nodes))),
+                "trie_path_len_mean": r3(mean(&tr_path)),
+                "trie_path_len_max": tr_path.iter().cloned().fold(0.0, f64::max),
+                "trie_live_nodes": trie::live_nodes(),
+                "rss_bytes": rss_bytes(),
+            });
+            eprintln!("checkpoint {} events: {} vertices, trie {:.1} ms, skip list {:.1} ms",
+                      committed, vertices, pct(&sorted(tail(&tr_ms)), 50.0), pct(&sorted(tail(&sl_ms)), 50.0));
+            records.push(rec);
+        }
+    }
+    write_json(&out, "trie.json", &json!({
+        "machine": machine(),
+        "params": { "events": n_events, "w": w, "retain": retain, "seed": seed, "path_samples": 256 },
+        "skip_node_bytes": std::mem::size_of::<SlNode>() + 2 * std::mem::size_of::<usize>(),
+        "trie_node_bytes": trie::node_bytes(),
+        "checkpoints": records,
+    }));
+}
+
 fn bench_retain(args: &[String]) {
     let n_events = arg_u64(args, "--events", 100_000);
     let w        = arg_u64(args, "--w", 512) as usize;
@@ -521,7 +724,7 @@ fn bench_retain(args: &[String]) {
     let mut rows = Vec::new();
     for &k in &ks {
         let nodes0 = live_nodes();
-        let epsl = Epsl::new(EpslConfig { retain: Some(k as usize) });
+        let epli = Epli::new(EpliConfig { retain: Some(k as usize) });
         let mut stream = Committed::new(seed);
         let mut committed = 0u64;
         let mut seal_s = 0.0;
@@ -529,25 +732,25 @@ fn bench_retain(args: &[String]) {
         while committed < n_events {
             for _ in 0..w.min((n_events - committed) as usize) {
                 let ev = stream.next();
-                epsl.insert(&ev.sources, &ev.targets);
+                epli.insert(&ev.sources, &ev.targets);
                 committed += 1;
             }
             let t0 = Instant::now();
-            epsl.seal();
+            epli.seal();
             seal_s += t0.elapsed().as_secs_f64();
             epochs += 1;
         }
         rows.push(json!({
-            "retain": k, "events": committed, "epochs": epochs, "vertices": epsl.node_count(),
-            "skip_live_nodes": live_nodes() - nodes0,
+            "retain": k, "events": committed, "epochs": epochs, "vertices": epli.node_count(),
+            "index_live_nodes": live_nodes() - nodes0,
             "seal_ms_mean": r3(seal_s * 1e3 / epochs as f64),
             "rss_bytes": rss_bytes(),
         }));
-        eprintln!("retain={k}: {} live skip-list nodes", live_nodes() - nodes0);
+        eprintln!("retain={k}: {} live trie nodes", live_nodes() - nodes0);
     }
     write_json(&out, "retain.json", &json!({
         "params": { "events": n_events, "w": w, "seed": seed },
-        "node_bytes": 144, "rows": rows }));
+        "node_bytes": lineage_engine::trie::node_bytes(), "rows": rows }));
 }
 
 // ── bench fixture ────────────────────────────────────────────────────────────
@@ -602,10 +805,12 @@ fn main() {
         Some("write")   => bench_write(&args),
         Some("payload") => bench_payload(&args),
         Some("retain")  => bench_retain(&args),
+        Some("trie")    => bench_trie(&args),
+        Some("sensitivity") => bench_sensitivity(&args),
         Some("fixture") => bench_fixture(&args),
         Some("hash")    => bench_hash(&args),
         _ => {
-            eprintln!("usage: bench <index|write|payload|retain|fixture|hash> [options]  (see the header of src/bin/bench.rs)");
+            eprintln!("usage: bench <index|write|payload|retain|trie|sensitivity|fixture|hash> [options]  (see the header of src/bin/bench.rs)");
             std::process::exit(2);
         }
     }

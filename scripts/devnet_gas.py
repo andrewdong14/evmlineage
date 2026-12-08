@@ -11,7 +11,7 @@ What it does
   1. starts `anvil --hardfork cancun`;
   2. deploys LineageAnchor, initialises it and stakes a committer;
   3. builds one real epoch with the Python reference (256 AE-TPCC events),
-     giving a real EPSL root and a real payload;
+     giving a real EPLI root and a real payload;
   4. commits epochs without blobs and records gasUsed from the receipts;
   5. sends the payload once to learn its versioned blob hash, then commits
      the epoch root in a blob-carrying transaction with that hash, and
@@ -33,7 +33,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "agent"))
-from evm_lineage import AeTpcc, Bcp, BlobPipeline, Epsl          # noqa: E402
+from evm_lineage import AeTpcc, Bcp, BlobPipeline, Epli          # noqa: E402
 
 PORT = int(os.environ.get("ANVIL_PORT", "8547"))
 RPC  = f"http://127.0.0.1:{PORT}"
@@ -77,8 +77,8 @@ def main():
         send(anchor, "registerCommitter()", [], K1, ["--value", "1ether"])
 
         # One real epoch from the reference implementation.
-        epsl = Epsl()
-        bcp = Bcp(epsl, BlobPipeline(keep_payloads=True), epoch_size=256)
+        epli = Epli()
+        bcp = Bcp(epli, BlobPipeline(keep_payloads=True), epoch_size=256)
         wl = AeTpcc(seed=42, beta=1)
         while bcp.committed_epochs < 5:
             ev = wl.next_event()

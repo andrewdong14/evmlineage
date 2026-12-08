@@ -2,7 +2,7 @@
 """
 paper_numbers.py — turn the measurements in results/ into LaTeX macros.
 
-Reads   results/index.json, index_run*.json, index_replay.json, retain.json,
+Reads   results/index.json, index_run*.json, index_replay.json, trie.json, sensitivity.json, retain.json,
         write.json, payload.json, hash.json, gas-report.json,
         devnet-report.json, toolchain.json
 Writes  results/results.tex   (\\input by the paper)
@@ -209,7 +209,7 @@ def main():
     M["ByRefBytesPerEvent"] = num(payload["by_reference_bytes_per_event_not_implemented"])
     M["PayloadKBPerEvent"] = f"{payload['rows'][3]['payload_bytes_per_event'] / 1024:.2f}"
 
-    # ── sealing: EPSL versus flat rebuild ───────────────────────────────
+    # ── sealing: EPLI versus flat rebuild ───────────────────────────────
     def now_rate(c):
         return w / (c["seal_ms_median"] / 1e3 + w * c["insert_us_per_event"] / 1e6)
     M["PlotSealSkip"] = " ".join(f"({c['vertices']},{c['seal_ms_median']:.1f})" for c in cps)
@@ -231,10 +231,10 @@ def main():
     M["InsertUs"] = f"{last['insert_us_per_event']:.1f}"
     M["RateMax"] = sig(now_rate(last), 2)
     M["RateMin"] = sig(now_rate(first), 2)
-    M["PathLenMax"] = f"{last['skip_path_len_mean']:.1f}"
-    M["PathLenMin"] = f"{first['skip_path_len_mean']:.1f}"
+    M["PathLenMax"] = f"{last['path_len_mean']:.1f}"
+    M["PathLenMin"] = f"{first['path_len_mean']:.1f}"
     M["FlatDepthMax"] = str(last["flat_path_len"])
-    M["PathFactor"] = f"{last['skip_path_len_mean'] / math.log2(last['vertices']):.2f}"
+    M["PathFactor"] = f"{last['path_len_mean'] / math.log2(last['vertices']):.2f}"
     M["FlatTreeMB"] = num(last["flat_tree_bytes"] / 2**20)
     # Run-to-run spread: reproduce.sh keeps every repetition as index_run<i>.json.
     runs = [json.loads(f.read_text())["checkpoints"][-1]["seal_ms_median"]
@@ -245,14 +245,35 @@ def main():
         note += f"; {ms(min(runs))}--{ms(max(runs))}\\,ms across {len(runs)}~runs"
     M["SealNote"] = note
 
+    # ── membership structure: skip list versus Merkle Patricia trie ─────
+    trie = load("trie.json")
+    tl = trie["checkpoints"][-1]
+    M["TrieVerticesM"] = f"{tl['vertices'] / 1e6:.2f}"
+    M["TrieSkipMs"] = ms(tl["skip_ms_median"])
+    M["TrieTrieMs"] = ms(tl["trie_ms_median"])
+    M["TrieSkipPath"] = f"{tl['skip_path_len_mean']:.1f}"
+    M["TrieTriePath"] = f"{tl['trie_path_len_mean']:.1f}"
+    M["TriePathSavingPct"] = f"{100 * (1 - tl['trie_path_len_mean'] / tl['skip_path_len_mean']):.0f}"
+    M["TrieTimeSavingPct"] = f"{100 * (1 - tl['trie_ms_median'] / tl['skip_ms_median']):.0f}"
+    M["TrieSkipHashes"] = f"{tl['skip_hashes_mean'] / tl['touched_mean']:.1f}"
+    M["TrieTrieHashes"] = f"{tl['trie_hashes_mean'] / tl['touched_mean']:.1f}"
+    M["TrieSkipNewNodes"] = f"{tl['skip_new_nodes_mean'] / tl['touched_mean']:.1f}"
+    M["TrieTrieNewNodes"] = f"{tl['trie_new_nodes_mean'] / tl['touched_mean']:.1f}"
+    M["TrieSkipNodeBytes"] = str(trie["skip_node_bytes"])
+    M["TrieTrieNodeBytes"] = str(trie["trie_node_bytes"])
+    M["TrieSkipVersionMB"] = f"{tl['skip_new_nodes_mean'] * trie['skip_node_bytes'] / 2**20:.1f}"
+    M["TrieTrieVersionMB"] = f"{tl['trie_new_nodes_mean'] * trie['trie_node_bytes'] / 2**20:.1f}"
+    M["SkipPathExtraPct"] = f"{100 * (tl['skip_path_len_mean'] / tl['trie_path_len_mean'] - 1):.0f}"
+    M["TriePathFactor"] = f"{tl['trie_path_len_mean'] / math.log2(tl['vertices']):.2f}"
+
     # ── memory ──────────────────────────────────────────────────────────
     M["RssGB"] = f"{last['rss_bytes'] / 2**30:.2f}"
     M["BytesPerVertex"] = num(last["rss_bytes"] / last["vertices"])
     M["GraphBytesPerVertex"] = num(last["graph_heap_bytes"] / last["vertices"])
-    M["NodesPerVertex"] = f"{last['skip_live_nodes'] / last['vertices']:.2f}"
+    M["NodesPerVertex"] = f"{last['index_live_nodes'] / last['vertices']:.2f}"
     rr = {r["retain"]: r for r in retain["rows"]}
     ks = sorted(rr)
-    per_version = (rr[ks[-1]]["skip_live_nodes"] - rr[ks[-2]]["skip_live_nodes"]) / (ks[-1] - ks[-2])
+    per_version = (rr[ks[-1]]["index_live_nodes"] - rr[ks[-2]]["index_live_nodes"]) / (ks[-1] - ks[-2])
     M["NodesPerVersionK"] = num(per_version / 1e3)
     M["MBPerVersion"] = f"{per_version * retain['node_bytes'] / 2**20:.0f}"
     M["RetainVerticesM"] = f"{rr[ks[0]]['vertices'] / 1e6:.2f}"
@@ -310,6 +331,33 @@ def main():
     M["ReplayOursMs"] = ms(ours["prove_ms_median"])
     M["ReplayRatio"] = sig(big["replay_bl2_ms_median"] / ours["prove_ms_median"], 2)
     M["ReplayUsPerEvent"] = f"{big['replay_bl2_ms_median'] * 1e3 / big['events']:.1f}"
+
+    # ── sensitivity to workload and epoch size ──────────────────────────
+    sens = load("sensitivity.json")
+    names = {"default": "Default", "warehouses": "Warehouses", "tx_per_step": "Tx per agent step",
+             "w": "Epoch size $w$"}
+    rows = []
+    for r in sens["rows"]:
+        label = names[r["param"]] + ("" if r["param"] == "default" else f" = {num(r['value'])}")
+        rows.append(f"{label} & {100 * r['agent_event_share']:.0f}\\% & {r['edges_per_event']:.0f} & "
+                    f"{r['touched_per_event']:.1f} & {r['hashes_per_touched']:.1f} & "
+                    f"{r['path_len_mean']:.1f} & {r['bl2_prove_us_per_expanded']:.1f} & "
+                    f"{r['bl2_proof_bytes_per_expanded'] / 1e3:.2f}")
+    M["RowsSens"] = " \\\\\n".join(rows) + " \\\\"
+    wl = [r for r in sens["rows"] if r["param"] != "w"]
+    def span(key, fmt):
+        return fmt.format(min(r[key] for r in wl)), fmt.format(max(r[key] for r in wl))
+    M["SensEventsK"] = num(sens["params"]["events"] / 1e3)
+    M["SensHashesMin"], M["SensHashesMax"] = span("hashes_per_touched", "{:.1f}")
+    M["SensPathMin"], M["SensPathMax"] = span("path_len_mean", "{:.1f}")
+    M["SensProveMin"], M["SensProveMax"] = span("bl2_prove_us_per_expanded", "{:.1f}")
+    M["SensEdgesMin"], M["SensEdgesMax"] = span("edges_per_event", "{:.0f}")
+    M["SensShareMin"] = f"{100 * min(r['agent_event_share'] for r in wl):.0f}"
+    M["SensShareMax"] = f"{100 * max(r['agent_event_share'] for r in wl):.0f}"
+    ws = {r["value"]: r for r in sens["rows"] if r["param"] == "w"}
+    M["SensHashesWSmall"] = f"{ws[min(ws)]['hashes_per_touched']:.1f}"
+    M["SensHashesWLarge"] = f"{ws[max(ws)]['hashes_per_touched']:.1f}"
+    M["SensWSmall"], M["SensWLarge"] = num(min(ws)), num(max(ws))
 
     # ── write path ──────────────────────────────────────────────────────
     rows = []

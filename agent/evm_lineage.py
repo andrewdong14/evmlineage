@@ -5,8 +5,8 @@ Provides:
 
   keccak256 / hash_pair      — hashing identical to LineageAnchor.sol
   LineageStore               — in-memory store for speculative (Phase 1) writes
-  Epsl                       — Epoch-Pinned Skip List: a persistent authenticated
-                               skip list over per-vertex lineage records. One
+  Epli                       — Epoch-Pinned Lineage Index: a persistent Merkle Patricia
+                               trie over per-vertex lineage records. One
                                version is sealed per epoch; its root is what the
                                BCP anchors on-chain.
   QueryProof / verify_query  — client-side verification without store access:
@@ -29,7 +29,7 @@ Hashing conventions (identical in Python, Rust and Solidity; H = keccak256):
   adjacency chain link   D'       = H(D || be64(epoch) || be32(k) || h_1..h_k)
                                     h_i ascending; D_0 = 0^32          44+32k B
   record digest          d        = H(h || be64(epoch0) || D_bwd || D_fwd) 104 B
-  skip-list leaf         leaf     = H(H(h || d))                    outer: 32 B
+  trie leaf              leaf     = H(H(h || d))                    outer: 32 B
   prune-log leaf                  = H(96-byte entry)
 
 A leaf is the hash of a 32-byte value and an interior label is the hash of a
@@ -359,7 +359,7 @@ class LineageStore:
         return self._merges / self._inserts if self._inserts else 0.0
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Epsl — Epoch-Pinned Skip List (paper Sect. 5)
+# Epli — Epoch-Pinned Lineage Index (paper: "The Epoch-Pinned Lineage Index")
 #
 # What is authenticated
 # ---------------------
@@ -374,13 +374,13 @@ class LineageStore:
 # digest covers h, epoch0 and the two chain heads; the leaf is the
 # double-hashed pair (h, digest).
 #
-# The leaves are organised in an authenticated skip list keyed by h
-# (Goodrich and Tamassia's construction with commutative hashing). Levels are
-# a deterministic function of h, so the structure — and therefore its root —
-# depends only on the set of records, not on insertion order. The list is
-# persistent: sealing an epoch applies the epoch's changes by path copying,
-# and the version of every retained epoch stays readable. Its root is what
-# the BCP anchors on-chain (Invariant I1).
+# The leaves are organised in a binary Merkle Patricia trie keyed by h: a
+# path-compressed trie whose branch labels are the sorted-pair hash of their
+# children. The shape — and therefore the root — depends only on the set of
+# records, not on insertion order. The trie is persistent: sealing an epoch
+# applies the epoch's changes by path copying, and the version of every
+# retained epoch stays readable. Its root is what the BCP anchors on-chain
+# (Invariant I1).
 #
 # What a query proves
 # -------------------
@@ -394,23 +394,7 @@ class LineageStore:
 # ══════════════════════════════════════════════════════════════════════════════
 
 ZERO32        = bytes(32)
-SENTINEL_LEAF = keccak256(b"EVM-Lineage/EPSL/sentinel")
-L_MAX         = 31
-
-
-def skip_level(h: bytes) -> int:
-    """Deterministic skip-list level of key h: the number of trailing zero
-    bits of h (as a big-endian integer), capped at L_MAX.
-
-    P(level >= k) = 2^-k for uniformly distributed hashes. The level must be
-    taken from the low-order end: the list is ordered by h, so bits from the
-    high-order end would give neighbouring keys the same level and the list
-    would degenerate into long runs.
-    """
-    v = int.from_bytes(h[28:32], "big")
-    if v == 0:
-        return L_MAX
-    return min((v & -v).bit_length() - 1, L_MAX)
+EMPTY_ROOT    = keccak256(b"EVM-Lineage/EPLI/empty")     # root of the empty index
 
 
 def chain_link(head: bytes, epoch: int, hashes: List[bytes]) -> bytes:
@@ -433,135 +417,106 @@ def record_digest(h: bytes, epoch0: int, bwd_head: bytes, fwd_head: bytes) -> by
 
 
 def node_leaf(vertex_hash: bytes, digest: bytes) -> bytes:
-    """Skip-list leaf: keccak256(keccak256(vertex_hash || digest)).
+    """Trie leaf: keccak256(keccak256(vertex_hash || digest)).
 
     LineageAnchor.slash recomputes exactly this from (vertexHash, digest).
     """
     return keccak256(keccak256(vertex_hash + digest))
 
 
-# ── Persistent authenticated skip list ────────────────────────────────────────
+# ── Persistent Merkle Patricia trie ───────────────────────────────────────────
 
-class _SlNode:
-    """Immutable skip-list node. `key is None` marks the sentinel tower
-    (minus infinity). A node of level 0 carries the leaf of its key; a node
-    of level i > 0 has a `down` pointer to level i-1 of the same tower.
-    `right` points to the next tower on this level only if that tower ends
-    on this level (the Goodrich-Tamassia "plateau" rule), which makes the
-    pointers a binary tree. Labels are computed on demand and cached."""
+class _TrieNode:
+    """Immutable node of the binary Patricia trie. A leaf node has `key` and
+    `leaf`; a branch node has `bit` (the first bit position, 0 = most
+    significant, in which the keys below `left` and `right` differ), and its
+    label is hash_pair(label(left), label(right)), computed once."""
+    __slots__ = ("key", "leaf", "bit", "left", "right", "_label")
 
-    __slots__ = ("key", "level", "leaf", "down", "right", "_label")
-
-    def __init__(self, key: Optional[bytes], level: int, leaf: Optional[bytes],
-                 down: Optional["_SlNode"], right: Optional["_SlNode"]):
-        self.key, self.level, self.leaf = key, level, leaf
-        self.down, self.right = down, right
-        self._label: Optional[bytes] = None
+    def __init__(self, key: Optional[bytes] = None, leaf: Optional[bytes] = None,
+                 bit: int = -1, left: Optional["_TrieNode"] = None,
+                 right: Optional["_TrieNode"] = None):
+        self.key, self.leaf, self.bit, self.left, self.right = key, leaf, bit, left, right
+        self._label: Optional[bytes] = leaf
 
     def label(self) -> bytes:
-        lab = self._label
-        if lab is None:
-            own = self.leaf if self.level == 0 else self.down.label()
-            lab = own if self.right is None else hash_pair(own, self.right.label())
-            self._label = lab
-        return lab
-
-    def with_right(self, right: Optional["_SlNode"]) -> "_SlNode":
-        return _SlNode(self.key, self.level, self.leaf, self.down, right)
-
-    def with_down(self, down: "_SlNode") -> "_SlNode":
-        return _SlNode(self.key, self.level, None, down, self.right)
+        if self._label is None:
+            self._label = hash_pair(self.left.label(), self.right.label())
+        return self._label
 
 
-def _sl_new() -> _SlNode:
-    return _SlNode(None, 0, SENTINEL_LEAF, None, None)
+def _bit_of(key: bytes, i: int) -> int:
+    return (key[i >> 3] >> (7 - (i & 7))) & 1
 
 
-def _sl_split(n: _SlNode, key: bytes, leaf: bytes) -> Tuple[_SlNode, _SlNode]:
-    """Split the sub-list under n at `key`. Returns (n', k): n' keeps the
-    keys below `key`; k is the new tower node of `key` on n's level and
-    takes over everything above `key`."""
-    r = n.right
-    if r is not None and r.key < key:
-        r2, k = _sl_split(r, key, leaf)
-        return n.with_right(r2), k
-    if n.level == 0:
-        return n.with_right(None), _SlNode(key, 0, leaf, None, r)
-    d2, kd = _sl_split(n.down, key, leaf)
-    return (_SlNode(n.key, n.level, None, d2, None),
-            _SlNode(key, n.level, None, kd, r))
+def _first_diff(a: bytes, b: bytes) -> Optional[int]:
+    """First bit position in which a and b differ, or None if equal."""
+    for i in range(32):
+        x = a[i] ^ b[i]
+        if x:
+            return i * 8 + (8 - x.bit_length())
+    return None
 
 
-def _sl_insert(n: _SlNode, key: bytes, level: int, leaf: bytes) -> _SlNode:
-    """Insert a new key (must be absent) whose tower ends on `level`;
-    requires n.level >= level. Returns the copy of n."""
-    r = n.right
-    if r is not None and r.key < key:
-        return n.with_right(_sl_insert(r, key, level, leaf))
-    if n.level > level:
-        return n.with_down(_sl_insert(n.down, key, level, leaf))
-    if level == 0:
-        return n.with_right(_SlNode(key, 0, leaf, None, r))
-    d2, kd = _sl_split(n.down, key, leaf)
-    return _SlNode(n.key, n.level, None, d2, _SlNode(key, level, None, kd, r))
+def _trie_label(root: Optional[_TrieNode]) -> bytes:
+    return EMPTY_ROOT if root is None else root.label()
 
 
-def _sl_update(n: _SlNode, key: bytes, leaf: bytes) -> _SlNode:
-    """Replace the leaf of an existing key."""
-    r = n.right
-    if r is not None and r.key <= key:
-        return n.with_right(_sl_update(r, key, leaf))
-    if n.level > 0:
-        return n.with_down(_sl_update(n.down, key, leaf))
-    if n.key != key:
-        raise KeyError("skip list: key not present")
-    return _SlNode(key, 0, leaf, None, r)
+def _trie_put(root: Optional[_TrieNode], key: bytes, leaf: bytes) -> Tuple[_TrieNode, bool]:
+    """Insert `key` or replace its leaf, copying the path. Returns the new
+    root and whether the key was new. The old root stays valid."""
+    if root is None:
+        return _TrieNode(key=key, leaf=leaf), True
+    n = root
+    while n.key is None:                       # the leaf the key's bits lead to
+        n = n.right if _bit_of(key, n.bit) else n.left
+    d = _first_diff(key, n.key)
+    path: List[_TrieNode] = []
+    n = root
+    while n.key is None and (d is None or n.bit < d):
+        path.append(n)
+        n = n.right if _bit_of(key, n.bit) else n.left
+    fresh = _TrieNode(key=key, leaf=leaf)
+    if d is None:
+        sub = fresh
+    elif _bit_of(key, d):
+        sub = _TrieNode(bit=d, left=n, right=fresh)
+    else:
+        sub = _TrieNode(bit=d, left=fresh, right=n)
+    for b in reversed(path):
+        sub = (_TrieNode(bit=b.bit, left=b.left, right=sub) if _bit_of(key, b.bit)
+               else _TrieNode(bit=b.bit, left=sub, right=b.right))
+    return sub, d is not None
 
 
-def _sl_path(n: _SlNode, key: bytes, out: List[bytes]) -> bool:
-    """Append the membership path of `key` to `out`, bottom-up. Folding the
-    key's leaf with the path by `hash_pair` yields the root label."""
-    r = n.right
-    if r is not None and r.key <= key:
-        if not _sl_path(r, key, out):
-            return False
-        out.append(n.leaf if n.level == 0 else n.down.label())
-        return True
-    if n.level > 0:
-        if not _sl_path(n.down, key, out):
-            return False
-        if r is not None:
-            out.append(r.label())
-        return True
+def _trie_path(root: Optional[_TrieNode], key: bytes, out: List[bytes]) -> bool:
+    """Append the membership path of `key` (sibling labels, leaf side
+    first) to `out`. Returns False, leaving `out` unchanged, if absent."""
+    sibs: List[bytes] = []
+    n = root
+    if n is None:
+        return False
+    while n.key is None:
+        if _bit_of(key, n.bit):
+            sibs.append(n.left.label()); n = n.right
+        else:
+            sibs.append(n.right.label()); n = n.left
     if n.key != key:
         return False
-    if r is not None:
-        out.append(r.label())
+    out.extend(reversed(sibs))
     return True
 
 
-def _sl_grow(root: _SlNode, level: int) -> _SlNode:
-    """Raise the sentinel tower so that it reaches `level`. A sentinel node
-    without a right neighbour passes its label through, so growing the
-    tower does not change the root."""
-    while root.level < level:
-        root = _SlNode(None, root.level + 1, None, root, None)
-    return root
-
-
-def sl_keys(root: _SlNode) -> List[bytes]:
-    """All keys of a skip-list version in ascending order (test helper)."""
+def trie_keys(root: Optional[_TrieNode]) -> List[bytes]:
+    """All keys of a trie version in ascending order (test helper)."""
     out: List[bytes] = []
-    stack = [root]
+    stack = [root] if root is not None else []
     while stack:
         x = stack.pop()
-        if x.right is not None:
-            stack.append(x.right)
-        if x.level == 0:
-            if x.key is not None:
-                out.append(x.key)
+        if x.key is not None:
+            out.append(x.key)
         else:
-            stack.append(x.down)
+            stack.append(x.right); stack.append(x.left)
     return out
 
 
@@ -600,7 +555,7 @@ class _Adj:
         return chain_head(self.as_of(e))
 
 
-class EpslNode:
+class EpliNode:
     """A vertex of the committed lineage graph."""
 
     __slots__ = ("hash", "epoch", "bwd", "fwd")
@@ -622,7 +577,7 @@ class EpslNode:
 @dataclass
 class EpochRoot:
     epoch:        int
-    root:         bytes       # skip-list root after sealing `epoch`
+    root:         bytes       # trie root after sealing `epoch`
     new_vertices: int         # vertices that first appeared in this epoch
     touched:      int         # records that changed in this epoch
     commit_block: int = 0     # filled after on-chain confirmation
@@ -827,11 +782,11 @@ class QueryResult:
     sealed: bool                     # False for answers that include open-epoch edges
 
 
-class Epsl:
-    """Epoch-Pinned Skip List index (paper Sect. 5).
+class Epli:
+    """Epoch-Pinned Lineage Index index (paper: "The Epoch-Pinned Lineage Index").
 
     Usage: `insert` records the edges of committed events in the open
-    epoch; `seal` closes the epoch, applies its changes to the skip list
+    epoch; `seal` closes the epoch, applies its changes to the trie
     and returns the new root; `query` answers against any retained sealed
     epoch with a proof. `retain` bounds how many sealed versions stay
     readable (None = all); roots of older epochs stay available.
@@ -841,11 +796,11 @@ class Epsl:
                  retain: Optional[int] = None):
         self.store   = store if store is not None else LineageStore()
         self._lock   = threading.RLock()
-        self._nodes: Dict[bytes, EpslNode] = {}
+        self._nodes: Dict[bytes, EpliNode] = {}
         self._dirty: Set[bytes] = set()
         self._epoch  = 0                                   # the open epoch
-        self._root   = _sl_new()                           # last sealed version
-        self._versions: "OrderedDict[int, _SlNode]" = OrderedDict()
+        self._root: Optional[_TrieNode] = None             # last sealed version
+        self._versions: "OrderedDict[int, Optional[_TrieNode]]" = OrderedDict()
         self._epoch_roots: List[EpochRoot] = []
         self._retain = retain
         self._edges  = 0
@@ -867,7 +822,7 @@ class Epsl:
             e = self._epoch
             for h in srcs + tgts:
                 if h not in self._nodes:
-                    self._nodes[h] = EpslNode(h, e)
+                    self._nodes[h] = EpliNode(h, e)
                     self._dirty.add(h)
             for t in tgts:
                 tn = self._nodes[t]
@@ -883,7 +838,7 @@ class Epsl:
 
     def seal(self) -> EpochRoot:
         """Seal the open epoch: extend the adjacency chains of the touched
-        vertices, write their new leaves into the skip list by path copying,
+        vertices, write their new leaves into the trie by path copying,
         and open the next epoch. The returned root is what the BCP submits
         to the anchor contract (Invariant I1)."""
         with self._lock:
@@ -897,13 +852,11 @@ class Epsl:
                         adj.groups.append((e, hs))
                         adj.pending = []
                 leaf = node_leaf(h, record_digest(h, n.epoch, n.bwd.head, n.fwd.head))
-                if n.epoch == e:
-                    level = skip_level(h)
-                    root = _sl_insert(_sl_grow(root, level), h, level, leaf)
-                    new += 1
-                else:
-                    root = _sl_update(root, h, leaf)
-            er = EpochRoot(epoch=e, root=root.label(), new_vertices=new,
+                root, fresh = _trie_put(root, h, leaf)
+                if fresh != (n.epoch == e):
+                    raise RuntimeError("index corrupt: trie and vertex table disagree")
+                new += fresh
+            er = EpochRoot(epoch=e, root=_trie_label(root), new_vertices=new,
                            touched=len(self._dirty))
             self._dirty.clear()
             self._root = root
@@ -982,7 +935,7 @@ class Epsl:
                 if e >= self._epoch:
                     raise ValueError(f"epoch {e} is not sealed")
                 version = self._versions.get(e)
-                if prove and e >= 0 and version is None:
+                if prove and e >= 0 and e not in self._versions:
                     raise ValueError(f"epoch {e} is no longer retained")
             node = self._nodes.get(origin)
             if e < 0 or node is None or node.epoch > e:
@@ -1013,7 +966,7 @@ class Epsl:
                             order.append(nb)
                 elif prove:
                     path: List[bytes] = []
-                    if not _sl_path(version, h, path):
+                    if not _trie_path(version, h, path):
                         raise RuntimeError("index corrupt: vertex missing from sealed version")
                     entries.append(ProofEntry(h=h, epoch0=n.epoch, groups=list(groups),
                                               other_head=other.head_as_of(e), path=path))
@@ -1032,15 +985,15 @@ class Epsl:
             e = self._epoch - 1 if epoch is None else epoch
             version = self._versions.get(e)
             node = self._nodes.get(h)
-            if version is None or node is None or node.epoch > e:
+            if e not in self._versions or node is None or node.epoch > e:
                 return None
             path: List[bytes] = []
-            if not _sl_path(version, h, path):
+            if not _trie_path(version, h, path):
                 return None
             digest = node.digest_as_of(e)
             return MembershipProof(vertex=h, epoch=e, digest=digest,
                                    leaf=node_leaf(h, digest), path=path,
-                                   root=version.label())
+                                   root=_trie_label(version))
 
     # ── Introspection ──────────────────────────────────────────────────────
 
@@ -1271,13 +1224,13 @@ class BlobPipeline:
             return list(self._submitted)
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Bcp — Branch Commit Protocol (paper Sect. 6, Algorithm 3)
+# Bcp — Branch Commit Protocol (paper: "The Branch Commit Protocol", Algorithm 3)
 #
 # Five phases per agent decision step:
 #   Phase 1 — Speculative write: ALL beta branches -> off-chain LineageStore;
 #             the index and the chain are not touched.
 #   Phase 2 — Policy scoring: winner = arg max Score(B, P).
-#   Phase 3 — The WINNING branch's events enter the EPSL (open epoch).
+#   Phase 3 — The WINNING branch's events enter the EPLI (open epoch).
 #   Phase 4 — Epoch batching: when the batch holds w events (or on flush),
 #             seal the epoch, publish its payload and call
 #             commitRoot(root, epoch, dataHash).
@@ -1302,7 +1255,7 @@ class Branch:
 @dataclass
 class CommitResult:
     epoch:         int
-    root:          bytes        # EPSL root anchored on-chain
+    root:          bytes        # EPLI root anchored on-chain
     data_hash:     bytes        # commitment to the epoch payload
     event_count:   int
     payload_bytes: int
@@ -1390,7 +1343,7 @@ class PruneLogEntry:
     ts_ms:       int
 
     def pack(self) -> bytes:
-        """96-byte wire format (paper Sect. 6.2)."""
+        """96-byte wire format (paper: "Prune Log")."""
         return (
             sha256(self.branch_id.to_bytes(8, "big"))          # 32 B branch id
             + self.branch_hash                                  # 32 B
@@ -1475,20 +1428,20 @@ class PruneLog:
 class Bcp:
     """Branch Commit Protocol orchestrator (paper Algorithm 3).
 
-    The epoch counter belongs to the EPSL: events are tagged with the open
+    The epoch counter belongs to the EPLI: events are tagged with the open
     epoch when they are indexed, and sealing closes it. Indexing, batching
     and sealing happen under one lock, so an event can never be tagged
     with an epoch that has already been sealed.
     """
 
-    def __init__(self, epsl: Epsl, blob: BlobPipeline,
+    def __init__(self, epli: Epli, blob: BlobPipeline,
                  epoch_size: int = 512, finality_s: float = 1.0,
                  arrival_hz: float = 100.0,
                  anchor: Optional[InMemoryAnchor] = None,
                  prune_batch: int = PruneLog.DEFAULT_BATCH):
         if epoch_size < 1:
             raise ValueError("epoch_size must be positive")
-        self._epsl       = epsl
+        self._epli       = epli
         self._blob       = blob
         self._epoch_size = epoch_size
         self._finality_s = finality_s
@@ -1503,7 +1456,7 @@ class Bcp:
 
     @property
     def store(self) -> LineageStore:
-        return self._epsl.store
+        return self._epli.store
 
     # ── Phase 1: speculative off-chain write ──────────────────────────────
 
@@ -1564,7 +1517,7 @@ class Bcp:
         commit = None
         with self._lock:
             for sources, targets in events:
-                self._epsl.insert(sources, targets)
+                self._epli.insert(sources, targets)
                 self._batch.append((list(sources), list(targets)))
                 if len(self._batch) >= self._epoch_size:
                     commit = self._commit_locked()
@@ -1579,7 +1532,7 @@ class Bcp:
 
     def _commit_locked(self) -> CommitResult:
         events, self._batch = self._batch, []
-        er        = self._epsl.seal()                              # I1
+        er        = self._epli.seal()                              # I1
         data_hash = self._blob.submit(er, events)
         self.anchor.commit_root(er.root, er.epoch, data_hash)      # I2
         sub = self._blob.submissions[-1]
@@ -1624,7 +1577,7 @@ class Bcp:
             for h in targets:            # sources may pre-exist / be shared
                 v = self.store.get_vertex(h)
                 if v is not None and (v.branch_mask & ~loser_bit) == 0 \
-                        and not self._epsl.has_vertex(h):
+                        and not self._epli.has_vertex(h):
                     self.store.remove_vertex(h)
                     gone.append(h)
             if gone:
@@ -1641,7 +1594,7 @@ class Bcp:
 
     @property
     def current_epoch(self) -> int:
-        return self._epsl.current_epoch
+        return self._epli.current_epoch
 
     @property
     def committed_epochs(self) -> int:
@@ -1863,28 +1816,28 @@ class QueryResponse:
 
 
 class LineageService:
-    """Service facade over the BCP and the EPSL.
+    """Service facade over the BCP and the EPLI.
 
     Writes take the BCP's direct path. Queries are pinned to a sealed
     epoch and return the QueryProof; `anchored` is True only if the proof
     verifies against the root that the anchor holds for that epoch.
     """
 
-    def __init__(self, epsl: Epsl, bcp: Bcp):
-        self._epsl    = epsl
+    def __init__(self, epli: Epli, bcp: Bcp):
+        self._epli    = epli
         self._bcp     = bcp
         self._lock    = threading.Lock()
         self._metrics = {"writes_total": 0, "queries_bl": 0,
                          "queries_fi":   0, "queries_ts": 0}
 
     def write_lineage(self, req: WriteRequest) -> WriteResponse:
-        before = self._epsl.node_count
+        before = self._epli.node_count
         epoch  = self._bcp.current_epoch
         hashes = self._bcp.write_direct(req.sources, req.targets, req.branch_id)
         with self._lock:
             self._metrics["writes_total"] += 1
         return WriteResponse(inserted_hashes=hashes,
-                             new_vertices=self._epsl.node_count - before,
+                             new_vertices=self._epli.node_count - before,
                              epoch=epoch)
 
     def query_bl(self, req: QueryRequest) -> QueryResponse:
@@ -1916,7 +1869,7 @@ class LineageService:
     def _query(self, kind: str, counter: str, req: QueryRequest) -> QueryResponse:
         with self._lock:
             self._metrics[counter] += 1
-        res   = self._epsl.query(req.vertex_hash, kind, req.epoch, req.max_depth)
+        res   = self._epli.query(req.vertex_hash, kind, req.epoch, req.max_depth)
         proof = res.proof
         verified = proof is not None and verify_query(proof, proof.root) == res.hashes
         onchain  = self._bcp.anchor.epoch_root(res.epoch) if res.epoch >= 0 else None
@@ -1971,7 +1924,7 @@ class AeTpccEvent:
 
 
 class AeTpcc:
-    """Agent-extended TPC-C workload generator (paper Sect. 9.1)."""
+    """Agent-extended TPC-C workload generator (paper: "Experimental Setup", Table II)."""
 
     DISTRICTS_PER_WH = 10
 
@@ -2194,8 +2147,8 @@ class AeTpcc:
             "n_events":      n_events,
             "tx_counts":     counts,
             "commits":       bcp.committed_epochs,
-            "epsl_nodes":    bcp._epsl.node_count,
-            "epsl_edges":    bcp._epsl.edge_count,
+            "epli_nodes":    bcp._epli.node_count,
+            "epli_edges":    bcp._epli.edge_count,
             "dedup_ratio":   bcp.store.dedup_ratio,
             "pruned":        bcp.total_pruned,
             "write_p50_ms":  round(p50,  4),
@@ -2273,27 +2226,24 @@ def conformance_scenario() -> List[List[Event]]:
 
 def conformance_vectors() -> Dict[str, Any]:
     hx = lambda b: b.hex()
-    epsl = Epsl()
+    epli = Epli()
     out: Dict[str, Any] = {
-        "format": 2,
-        "sentinel_leaf": hx(SENTINEL_LEAF),
-        "l_max": L_MAX,
-        "levels": [{"h": hx(_vec_item(i)), "level": skip_level(_vec_item(i))}
-                   for i in range(24)],
+        "format": 3,
+        "empty_root": hx(EMPTY_ROOT),
         "epochs": [], "membership": [], "queries": [],
     }
     scenario = conformance_scenario()
     for events in scenario:
         for s, t in events:
-            epsl.insert(s, t)
-        er = epsl.seal()
+            epli.insert(s, t)
+        er = epli.seal()
         out["epochs"].append({
             "epoch": er.epoch, "root": hx(er.root),
             "new_vertices": er.new_vertices, "touched": er.touched,
             "events": [{"s": [hx(x) for x in s], "t": [hx(x) for x in t]}
                        for s, t in events]})
     for i, e in [(0, 0), (41, 1), (41, 5), (50, 3), (10_000, 2), (77, 5)]:
-        mp = epsl.membership(_vec_item(i), e)
+        mp = epli.membership(_vec_item(i), e)
         assert mp is not None and mp.verify()
         out["membership"].append({
             "h": hx(mp.vertex), "epoch": e, "digest": hx(mp.digest),
@@ -2305,14 +2255,14 @@ def conformance_vectors() -> Dict[str, Any]:
             ("TS", _vec_item(41), 5, None), ("FI", _vec_item(3), 5, 2),
             ("FI", _vec_item(0), 0, None), ("BL", _vec_item(50), 5, None),
             ("FI", _vec_item(10_000), 5, None)]:
-        res = epsl.query(origin, kind, e, depth)
+        res = epli.query(origin, kind, e, depth)
         assert res.proof is not None
-        root = epsl.get_epoch_root(e).root
+        root = epli.get_epoch_root(e).root
         assert verify_query(res.proof, root) == res.hashes
         out["queries"].append({
             "kind": kind, "origin": hx(origin), "epoch": e, "max_depth": depth,
             "result": [hx(x) for x in res.hashes], "proof": hx(res.proof.to_bytes())})
-    er0 = epsl.get_epoch_root(0)
+    er0 = epli.get_epoch_root(0)
     raw = encode_blob(0, er0.root, scenario[0], CODEC_RAW)
     out["payload"] = {"epoch": 0, "raw": hx(raw), "data_hash": hx(sha256(raw)),
                       "zlib": hx(encode_blob(0, er0.root, scenario[0], CODEC_ZLIB))}
@@ -2468,14 +2418,14 @@ def _run_tests():
         assert store.scan_edges(src, 0, 5) == [] and store.edge_count == 0
     test("store_edge_scan_and_drop", t_edge_scan)
 
-    # ── Authenticated skip list ───────────────────────────────────────────
-    print("\n── Authenticated skip list " + "─" * 31)
+    # ── Merkle Patricia trie ──────────────────────────────────────────────
+    print("\n── Merkle Patricia trie " + "─" * 34)
 
-    def build(keys: List[bytes], leaf=lambda k: H(b"leaf" + k)) -> _SlNode:
-        root = _sl_new()
+    def build(keys: List[bytes], leaf=lambda k: H(b"leaf" + k)) -> Optional[_TrieNode]:
+        root = None
         for k in keys:
-            lv = skip_level(k)
-            root = _sl_insert(_sl_grow(root, lv), k, lv, leaf(k))
+            root, fresh = _trie_put(root, k, leaf(k))
+            assert fresh
         return root
 
     def fold(leaf: bytes, path: List[bytes]) -> bytes:
@@ -2483,31 +2433,28 @@ def _run_tests():
             leaf = hash_pair(leaf, sib)
         return leaf
 
-    def t_levels():
-        hs = [H(str(i)) for i in range(4096)]
-        lv = [skip_level(h) for h in hs]
-        assert all(0 <= x <= L_MAX for x in lv)
-        assert 0.45 < sum(1 for x in lv if x >= 1) / len(lv) < 0.55
-        assert 0.20 < sum(1 for x in lv if x >= 2) / len(lv) < 0.30
-        assert skip_level(bytes(32)) == L_MAX
-        assert skip_level(bytes(31) + b"\x01") == 0
-        assert skip_level(bytes(31) + b"\x08") == 3
-        assert skip_level(b"\x01" + bytes(31)) == L_MAX     # high-order bits are ignored
-    test("levels_are_geometric_and_low_order", t_levels)
+    def t_bits():
+        assert _bit_of(b"\x80" + bytes(31), 0) == 1 and _bit_of(b"\x80" + bytes(31), 1) == 0
+        assert _bit_of(bytes(31) + b"\x01", 255) == 1
+        assert _first_diff(bytes(32), bytes(32)) is None
+        assert _first_diff(bytes(32), b"\x80" + bytes(31)) == 0
+        assert _first_diff(bytes(32), bytes(31) + b"\x01") == 255
+        assert _first_diff(b"\x10" + bytes(31), b"\x18" + bytes(31)) == 4
+    test("bit_positions_count_from_the_high_end", t_bits)
 
     def t_empty_root():
-        assert _sl_new().label() == SENTINEL_LEAF != bytes(32)
-        assert _sl_grow(_sl_new(), 9).label() == SENTINEL_LEAF
-    test("empty_root_is_sentinel", t_empty_root)
+        assert _trie_label(None) == EMPTY_ROOT != bytes(32)
+        assert not _trie_path(None, H("absent"), [])
+    test("empty_root_is_a_constant", t_empty_root)
 
     def t_history_independent():
         keys = [H(str(i)) for i in range(300)]
-        r1 = build(keys).label()
+        r1 = _trie_label(build(keys))
         rng = random.Random(1)
         for _ in range(3):
             shuffled = keys[:]; rng.shuffle(shuffled)
-            assert build(shuffled).label() == r1
-        assert sl_keys(build(keys)) == sorted(keys)
+            assert _trie_label(build(shuffled)) == r1
+        assert trie_keys(build(keys)) == sorted(keys)
     test("root_independent_of_insertion_order", t_history_independent)
 
     def t_membership_all():
@@ -2516,23 +2463,25 @@ def _run_tests():
             root = build(keys)
             for k in keys:
                 path: List[bytes] = []
-                assert _sl_path(root, k, path)
+                assert _trie_path(root, k, path)
                 assert fold(H(b"leaf" + k), path) == root.label(), f"n={n}"
-            assert not _sl_path(root, H("absent"), [])
+            path = [b"keep"]
+            assert not _trie_path(root, H("absent"), path) and path == [b"keep"]
     test("membership_paths_all_keys", t_membership_all)
 
     def t_update_and_persistence():
         keys = [H(str(i)) for i in range(64)]
         v1 = build(keys)
         k = keys[17]
-        v2 = _sl_update(v1, k, H("new leaf"))
-        assert v1.label() != v2.label()
+        v2, fresh = _trie_put(v1, k, H("new leaf"))
+        assert not fresh and v1.label() != v2.label()
         p1: List[bytes] = []; p2: List[bytes] = []
-        assert _sl_path(v1, k, p1) and _sl_path(v2, k, p2)
+        assert _trie_path(v1, k, p1) and _trie_path(v2, k, p2)
         assert fold(H(b"leaf" + k), p1) == v1.label()       # old version intact
         assert fold(H("new leaf"), p2) == v2.label()
         assert fold(H(b"leaf" + k), p2) != v2.label()
-        assert raises(lambda: _sl_update(v1, H("absent"), H("x")), KeyError)
+        v3, fresh = _trie_put(v1, H("another key"), H("x"))
+        assert fresh and trie_keys(v1) == sorted(keys) and len(trie_keys(v3)) == 65
     test("update_copies_path_old_version_intact", t_update_and_persistence)
 
     def t_path_length_logarithmic():
@@ -2541,10 +2490,10 @@ def _run_tests():
         total = 0
         for k in keys:
             path: List[bytes] = []
-            _sl_path(root, k, path); total += len(path)
+            _trie_path(root, k, path); total += len(path)
         avg = total / len(keys)
-        assert 1.0 * math.log2(2000) < avg < 2.2 * math.log2(2000), avg
-    test("path_length_about_1.5_log2_n", t_path_length_logarithmic)
+        assert 0.95 * math.log2(2000) < avg < 1.25 * math.log2(2000), avg
+    test("path_length_about_log2_n", t_path_length_logarithmic)
 
     # ── Adjacency chains ──────────────────────────────────────────────────
     print("\n── Adjacency chains " + "─" * 38)
@@ -2563,35 +2512,35 @@ def _run_tests():
         assert adj.as_of(-1) == [] and adj.head_as_of(-1) == ZERO32
     test("chain_links_and_as_of", t_chain)
 
-    # ── Epsl ──────────────────────────────────────────────────────────────
-    print("\n── Epsl " + "─" * 50)
+    # ── Epli ──────────────────────────────────────────────────────────────
+    print("\n── Epli " + "─" * 50)
 
     def t_insert_creates_vertices_and_edges():
-        epsl = Epsl()
+        epli = Epli()
         s, t_ = H("oracle"), H("decision")
-        assert epsl.insert([s], [t_]) == [s, t_]
-        epsl.insert([s], [t_])                      # duplicate edge ignored
-        epsl.insert([t_], [t_])                     # self-loop ignored
-        assert epsl.node_count == 2 and epsl.edge_count == 1
-        assert raises(lambda: epsl.insert([b"short"], [t_]), ValueError)
+        assert epli.insert([s], [t_]) == [s, t_]
+        epli.insert([s], [t_])                      # duplicate edge ignored
+        epli.insert([t_], [t_])                     # self-loop ignored
+        assert epli.node_count == 2 and epli.edge_count == 1
+        assert raises(lambda: epli.insert([b"short"], [t_]), ValueError)
     test("insert_creates_vertices_and_edges", t_insert_creates_vertices_and_edges)
 
     def t_seal_and_roots():
-        epsl = Epsl()
-        assert epsl.latest_sealed == -1 and epsl.latest_epoch_root() is None
+        epli = Epli()
+        assert epli.latest_sealed == -1 and epli.latest_epoch_root() is None
         for i in range(10):
-            epsl.insert([], [H(f"item-{i}")])
-        er = epsl.seal()
+            epli.insert([], [H(f"item-{i}")])
+        er = epli.seal()
         assert er.epoch == 0 and er.new_vertices == 10 and er.touched == 10
-        assert er.root not in (bytes(32), SENTINEL_LEAF)
-        assert epsl.current_epoch == 1 and epsl.get_epoch_root(0) == er
-        er1 = epsl.seal()                           # empty epoch: root unchanged
+        assert er.root not in (bytes(32), EMPTY_ROOT)
+        assert epli.current_epoch == 1 and epli.get_epoch_root(0) == er
+        er1 = epli.seal()                           # empty epoch: root unchanged
         assert er1.epoch == 1 and er1.root == er.root and er1.touched == 0
     test("seal_returns_root_and_opens_next_epoch", t_seal_and_roots)
 
     def t_root_depends_only_on_records():
         evs = [([H("a")], [H("b")]), ([H("b"), H("c")], [H("d")]), ([], [H("e")])]
-        e1 = Epsl(); e2 = Epsl()
+        e1 = Epli(); e2 = Epli()
         for s, t_ in evs:
             e1.insert(s, t_)
         for s, t_ in reversed(evs):
@@ -2600,48 +2549,48 @@ def _run_tests():
     test("root_depends_only_on_records", t_root_depends_only_on_records)
 
     def t_query_needs_seal():
-        epsl = Epsl()
+        epli = Epli()
         s, t_ = H("oracle"), H("decision")
-        epsl.insert([s], [t_])
-        assert epsl.query_bl(t_).hashes == []                  # nothing sealed yet
-        fresh = epsl.query(t_, "BL", pending=True)
+        epli.insert([s], [t_])
+        assert epli.query_bl(t_).hashes == []                  # nothing sealed yet
+        fresh = epli.query(t_, "BL", pending=True)
         assert fresh.hashes == [t_, s] and fresh.proof is None and not fresh.sealed
-        root = epsl.seal().root
-        res = epsl.query_bl(t_)
+        root = epli.seal().root
+        res = epli.query_bl(t_)
         assert res.hashes == [t_, s] and res.sealed and res.epoch == 0
         assert res.proof.root == root and verify_query(res.proof, root) == res.hashes
-        assert raises(lambda: epsl.query_bl(t_, epoch=1), ValueError)
-        assert epsl.query_bl(H("unknown")).proof is None
+        assert raises(lambda: epli.query_bl(t_, epoch=1), ValueError)
+        assert epli.query_bl(H("unknown")).proof is None
     test("queries_are_pinned_to_sealed_epochs", t_query_needs_seal)
 
     def chain_index(n: int = 4):
         """v0 -> v1 -> ... -> v(n-1), one event per epoch."""
-        epsl = Epsl()
+        epli = Epli()
         vs = [H(f"chain-{i}") for i in range(n)]
         roots = []
-        epsl.insert([], [vs[0]])
+        epli.insert([], [vs[0]])
         for i in range(1, n):
-            epsl.insert([vs[i - 1]], [vs[i]])
-            roots.append(epsl.seal().root)
-        return epsl, vs, roots
+            epli.insert([vs[i - 1]], [vs[i]])
+            roots.append(epli.seal().root)
+        return epli, vs, roots
 
     def t_bl_fi_full():
-        epsl, vs, roots = chain_index(4)
-        bl = epsl.query_bl(vs[3])
+        epli, vs, roots = chain_index(4)
+        bl = epli.query_bl(vs[3])
         assert bl.hashes == [vs[3], vs[2], vs[1], vs[0]]
         assert verify_query(bl.proof, roots[-1]) == bl.hashes
-        fi = epsl.query_fi(vs[0])
+        fi = epli.query_fi(vs[0])
         assert fi.hashes == vs
         assert verify_query(fi.proof, roots[-1]) == fi.hashes
         assert len(bl.proof.entries) == 4 and bl.proof.path_hashes > 0
     test("backward_and_forward_closure", t_bl_fi_full)
 
     def t_depth_bound():
-        epsl, vs, roots = chain_index(5)
-        res = epsl.query_bl(vs[4], max_depth=1)
+        epli, vs, roots = chain_index(5)
+        res = epli.query_bl(vs[4], max_depth=1)
         assert res.hashes == [vs[4], vs[3]] and len(res.proof.entries) == 1
         assert verify_query(res.proof, roots[-1]) == res.hashes
-        res2 = epsl.query_bl(vs[4], max_depth=3)
+        res2 = epli.query_bl(vs[4], max_depth=3)
         assert res2.hashes == [vs[4], vs[3], vs[2], vs[1]]
         assert verify_query(res2.proof, roots[-1]) == res2.hashes
         # claiming a different bound with the same records fails either way
@@ -2649,104 +2598,104 @@ def _run_tests():
         assert verify_query(res2.proof, roots[-1]) is None      # padded
         res2.proof.max_depth = 4
         assert verify_query(res2.proof, roots[-1]) is None      # incomplete
-        assert raises(lambda: epsl.query_bl(vs[4], max_depth=0), ValueError)
+        assert raises(lambda: epli.query_bl(vs[4], max_depth=0), ValueError)
     test("depth_bounded_queries", t_depth_bound)
 
     def t_ts_pinned():
-        epsl = Epsl()
+        epli = Epli()
         old, mid, new_ = H("old"), H("mid"), H("new")
-        epsl.insert([old], [mid]); r0 = epsl.seal().root
-        epsl.insert([new_], [mid]); epsl.insert([mid], [H("later")]); r1 = epsl.seal().root
-        ts = epsl.query_ts(mid, 0)
+        epli.insert([old], [mid]); r0 = epli.seal().root
+        epli.insert([new_], [mid]); epli.insert([mid], [H("later")]); r1 = epli.seal().root
+        ts = epli.query_ts(mid, 0)
         assert ts.hashes == [mid, old]
         assert verify_query(ts.proof, r0) == ts.hashes
         assert verify_query(ts.proof, r1) is None
-        now = epsl.query_bl(mid)
+        now = epli.query_bl(mid)
         assert set(now.hashes) == {mid, old, new_}
         assert verify_query(now.proof, r1) == now.hashes
         # the record of `mid` grew by one group in epoch 1
         assert [ep for ep, _ in now.proof.entries[0].groups] == [0, 1]
-        assert epsl.query_fi(mid, epoch=0).hashes == [mid]
-        assert epsl.query_ts(H("later"), 0).proof is None       # did not exist yet
+        assert epli.query_fi(mid, epoch=0).hashes == [mid]
+        assert epli.query_ts(H("later"), 0).proof is None       # did not exist yet
     test("temporal_slice_pinned_to_past_root", t_ts_pinned)
 
     def t_cycle():
-        epsl = Epsl()
+        epli = Epli()
         a, b = H("cyc-a"), H("cyc-b")
-        epsl.insert([a], [b]); epsl.insert([b], [a]); root = epsl.seal().root
-        res = epsl.query_bl(a)
+        epli.insert([a], [b]); epli.insert([b], [a]); root = epli.seal().root
+        res = epli.query_bl(a)
         assert res.hashes == [a, b] and verify_query(res.proof, root) == res.hashes
     test("cycles_terminate", t_cycle)
 
     def tamper_base():
-        epsl = Epsl()
+        epli = Epli()
         a, b, c, x = H("ta"), H("tb"), H("tc"), H("unrelated")
-        epsl.insert([a], [b]); epsl.insert([b], [c]); epsl.insert([], [x])
-        root = epsl.seal().root
-        return epsl, (a, b, c, x), root
+        epli.insert([a], [b]); epli.insert([b], [c]); epli.insert([], [x])
+        root = epli.seal().root
+        return epli, (a, b, c, x), root
 
     def t_tamper_record():
-        epsl, (a, b, c, x), root = tamper_base()
-        p = epsl.query_bl(c).proof
+        epli, (a, b, c, x), root = tamper_base()
+        p = epli.query_bl(c).proof
         assert verify_query(p, root) is not None
         p.entries[0].groups = []                    # claim c has no parents
         assert verify_query(p, root) is None
-        p = epsl.query_bl(c).proof
+        p = epli.query_bl(c).proof
         p.entries[1].other_head = H("forged")       # forge b's child list digest
         assert verify_query(p, root) is None
-        p = epsl.query_bl(c).proof
+        p = epli.query_bl(c).proof
         p.entries[0].epoch0 += 1
         assert verify_query(p, root) is None
     test("tampered_record_rejected", t_tamper_record)
 
     def t_tamper_suppress():
-        epsl, (a, b, c, x), root = tamper_base()
-        p = epsl.query_bl(c).proof
+        epli, (a, b, c, x), root = tamper_base()
+        p = epli.query_bl(c).proof
         p.entries = [en for en in p.entries if en.h != a]       # withhold an ancestor
         assert verify_query(p, root) is None
-        p = epsl.query_bl(c).proof
+        p = epli.query_bl(c).proof
         p.entries = p.entries[1:]                               # withhold the origin
         assert verify_query(p, root) is None
     test("suppressed_ancestor_rejected", t_tamper_suppress)
 
     def t_tamper_padding():
-        epsl, (a, b, c, x), root = tamper_base()
-        p = epsl.query_bl(c).proof
-        extra = epsl.query_bl(x).proof.entries[0]               # valid, but unrelated
+        epli, (a, b, c, x), root = tamper_base()
+        p = epli.query_bl(c).proof
+        extra = epli.query_bl(x).proof.entries[0]               # valid, but unrelated
         p.entries.append(extra)
         assert verify_query(p, root) is None
-        p = epsl.query_bl(c).proof
+        p = epli.query_bl(c).proof
         p.entries.append(p.entries[1])                          # duplicate
         assert verify_query(p, root) is None
     test("padded_answer_rejected", t_tamper_padding)
 
     def t_tamper_misc():
-        epsl, (a, b, c, x), root = tamper_base()
-        p = epsl.query_bl(c).proof
+        epli, (a, b, c, x), root = tamper_base()
+        p = epli.query_bl(c).proof
         p.kind = "FI"
         assert verify_query(p, root) is None
-        p = epsl.query_bl(c).proof
+        p = epli.query_bl(c).proof
         p.entries[0].path = p.entries[0].path[:-1]
         assert verify_query(p, root) is None
-        p = epsl.query_bl(c).proof
+        p = epli.query_bl(c).proof
         p.origin = b
         assert verify_query(p, root) is None
-        p = epsl.query_bl(c).proof
+        p = epli.query_bl(c).proof
         assert verify_query(p, H("another root")) is None
         p.epoch = -1
         assert verify_query(p, root) is None
-        epsl2 = Epsl()
-        epsl2.insert([a, b], [c]); r2 = epsl2.seal().root
-        p = epsl2.query_bl(c).proof
+        epli2 = Epli()
+        epli2.insert([a, b], [c]); r2 = epli2.seal().root
+        p = epli2.query_bl(c).proof
         ep, hs = p.entries[0].groups[0]
         p.entries[0].groups[0] = (ep, list(reversed(hs)))       # unsorted group
         assert verify_query(p, r2) is None
     test("malformed_proofs_rejected", t_tamper_misc)
 
     def t_wire_roundtrip():
-        epsl, (a, b, c, x), root = tamper_base()
+        epli, (a, b, c, x), root = tamper_base()
         for kind, origin, depth in [("BL", c, None), ("FI", a, 1), ("TS", c, 2)]:
-            p = epsl.query(origin, kind, 0, depth).proof
+            p = epli.query(origin, kind, 0, depth).proof
             raw = p.to_bytes()
             q = QueryProof.from_bytes(raw)
             assert q.to_bytes() == raw and p.byte_size == len(raw)
@@ -2757,11 +2706,11 @@ def _run_tests():
     test("proof_wire_format_roundtrip", t_wire_roundtrip)
 
     def t_membership_proof():
-        epsl, (a, b, c, x), root = tamper_base()
-        mp = epsl.membership(b)
+        epli, (a, b, c, x), root = tamper_base()
+        mp = epli.membership(b)
         assert mp is not None and mp.verify() and mp.verify(root)
         assert not mp.verify(H("other"))
-        assert epsl.membership(H("absent")) is None
+        assert epli.membership(H("absent")) is None
         anchor = InMemoryAnchor(); anchor.commit_root(root, 0, H("payload"))
         assert anchor.verify_proof(mp.leaf, mp.path, 0)
         assert not anchor.verify_proof(mp.leaf, mp.path[:-1], 0)
@@ -2775,22 +2724,22 @@ def _run_tests():
     test("equivocation_leaves_differ", t_equivocation_leaves_differ)
 
     def t_retention():
-        epsl = Epsl(retain=2)
+        epli = Epli(retain=2)
         vs = [H(f"r{i}") for i in range(5)]
         roots = []
         for i in range(1, 5):
-            epsl.insert([vs[i - 1]], [vs[i]]); roots.append(epsl.seal().root)
-        assert epsl.retained_epochs() == [2, 3]
-        assert verify_query(epsl.query_bl(vs[4]).proof, roots[3]) is not None
-        assert verify_query(epsl.query_ts(vs[3], 2).proof, roots[2]) is not None
-        assert raises(lambda: epsl.query_ts(vs[1], 0), ValueError)
-        assert epsl.get_epoch_root(0).root == roots[0]          # roots are kept
-        assert epsl.query(vs[1], "BL", 0, prove=False).hashes == [vs[1], vs[0]]
+            epli.insert([vs[i - 1]], [vs[i]]); roots.append(epli.seal().root)
+        assert epli.retained_epochs() == [2, 3]
+        assert verify_query(epli.query_bl(vs[4]).proof, roots[3]) is not None
+        assert verify_query(epli.query_ts(vs[3], 2).proof, roots[2]) is not None
+        assert raises(lambda: epli.query_ts(vs[1], 0), ValueError)
+        assert epli.get_epoch_root(0).root == roots[0]          # roots are kept
+        assert epli.query(vs[1], "BL", 0, prove=False).hashes == [vs[1], vs[0]]
     test("retention_window", t_retention)
 
     def t_randomised_against_naive():
         rng = random.Random(20261118)
-        epsl = Epsl()
+        epli = Epli()
         pool = [H(f"base-{i}") for i in range(30)]
         edges: List[Tuple[bytes, bytes, int]] = []
         roots: List[bytes] = []
@@ -2801,22 +2750,22 @@ def _run_tests():
                     tgts = rng.sample(pool, rng.randint(1, 2))          # re-derivations
                 else:
                     tgts = [H(f"out-{e}-{j}-{k}") for k in range(rng.randint(1, 3))]
-                epsl.insert(srcs, tgts)
+                epli.insert(srcs, tgts)
                 for s in srcs:
                     for t_ in tgts:
                         if s != t_ and not any(a == s and b == t_ for a, b, _ in edges):
                             edges.append((s, t_, e))
                 pool.extend(x for x in tgts if x not in pool)
-            roots.append(epsl.seal().root)
-        assert epsl.edge_count == len(edges)
+            roots.append(epli.seal().root)
+        assert epli.edge_count == len(edges)
         checked = 0
         for _ in range(250):
             origin = rng.choice(pool)
             kind   = rng.choice(["BL", "FI", "TS"])
             e      = rng.randrange(7)
             depth  = rng.choice([None, None, 1, 2, 3])
-            res = epsl.query(origin, kind, e, depth)
-            if origin not in epsl._nodes or epsl._nodes[origin].epoch > e:
+            res = epli.query(origin, kind, e, depth)
+            if origin not in epli._nodes or epli._nodes[origin].epoch > e:
                 assert res.hashes == [] and res.proof is None
                 continue
             want = _naive_reach(edges, origin, kind == "FI", e, depth)
@@ -2830,18 +2779,18 @@ def _run_tests():
     test("randomised_queries_match_naive_bfs", t_randomised_against_naive)
 
     def t_incremental_equals_rebuild():
-        """The persistent structure after many epochs equals a skip list
+        """The persistent structure after many epochs equals a trie
         built from scratch over the final leaves."""
         rng = random.Random(7)
-        epsl = Epsl()
+        epli = Epli()
         pool = [H(f"p{i}") for i in range(20)]
         for e in range(5):
             for j in range(25):
                 srcs = rng.sample(pool, rng.randint(1, 3))
                 tgts = [H(f"q-{e}-{j}")]
-                epsl.insert(srcs, tgts); pool.append(tgts[0])
-            last = epsl.seal()
-        leaves = {h: n.leaf_as_of(4) for h, n in epsl._nodes.items()}
+                epli.insert(srcs, tgts); pool.append(tgts[0])
+            last = epli.seal()
+        leaves = {h: n.leaf_as_of(4) for h, n in epli._nodes.items()}
         fresh = build(list(leaves), leaf=lambda k: leaves[k])
         assert fresh.label() == last.root
     test("incremental_versions_equal_rebuild", t_incremental_equals_rebuild)
@@ -2875,7 +2824,7 @@ def _run_tests():
 
     def t_blob_pipeline():
         bp = BlobPipeline(dry_run=True, keep_payloads=True)
-        epsl = Epsl(); epsl.insert([H("x")], [H("y")]); er = epsl.seal()
+        epli = Epli(); epli.insert([H("x")], [H("y")]); er = epli.seal()
         dh = bp.submit(er, [([H("x")], [H("y")])])
         sub = bp.submissions[0]
         assert dh == sha256(bp.payload(0)) and sub["blobs"] == 1 and sub["events"] == 1
@@ -2927,21 +2876,21 @@ def _run_tests():
     print("\n── Bcp " + "─" * 51)
 
     def mk(epoch_size: int = 512, **kw):
-        epsl = Epsl()
-        return Bcp(epsl, BlobPipeline(keep_payloads=True), epoch_size=epoch_size, **kw), epsl
+        epli = Epli()
+        return Bcp(epli, BlobPipeline(keep_payloads=True), epoch_size=epoch_size, **kw), epli
 
     def t_phase1_and_2():
-        bcp, epsl = mk()
+        bcp, epli = mk()
         s, t_ = H("src"), H("tgt")
         assert bcp.phase1_write([s], [t_], 1) == [s, t_]
-        assert epsl.node_count == 0 and bcp.store.vertex_count == 2
+        assert epli.node_count == 0 and bcp.store.vertex_count == 2
         bs  = [Branch(id=i, epoch=0) for i in range(3)]
         wid = Bcp.phase2_score(bs, scorer=lambda b: b.id * 0.5)
         assert wid == 2 and bs[2].is_winner
     test("phase1_store_only_phase2_argmax", t_phase1_and_2)
 
     def t_commit_when_full():
-        bcp, epsl = mk(epoch_size=3)
+        bcp, epli = mk(epoch_size=3)
         a, b, c, d = H("a"), H("b"), H("c"), H("d")
         bcp.write_direct([a], [b]); bcp.write_direct([b], [c])
         assert bcp.committed_epochs == 0 and bcp.batch_fill == 2
@@ -2949,7 +2898,7 @@ def _run_tests():
         assert bcp.committed_epochs == 1 and bcp.batch_fill == 0
         cm = bcp.commits[0]
         assert cm.epoch == 0 and cm.event_count == 3 and cm.blobs == 1
-        assert bcp.anchor.epoch_root(0) == cm.root == epsl.get_epoch_root(0).root   # I1
+        assert bcp.anchor.epoch_root(0) == cm.root == epli.get_epoch_root(0).root   # I1
         assert bcp.anchor.epoch_data_hash(0) == cm.data_hash
         assert bcp.current_epoch == 1 and bcp.flush_epoch() is None
         bcp.write_direct([d], [H("e")])
@@ -2965,15 +2914,15 @@ def _run_tests():
     test("commit_latency_formula", t_latency_formula)
 
     def t_speculative_branches():
-        bcp, epsl = mk()
+        bcp, epli = mk()
         shared, win, lose = H("oracle-shared"), H("win"), H("lose")
         b1 = Branch(id=1, epoch=0); b2 = Branch(id=2, epoch=0)
         b1.event_hashes = bcp.phase1_write([shared], [win],  1)
         b2.event_hashes = bcp.phase1_write([shared], [lose], 2)
-        assert epsl.node_count == 0 and bcp.store.vertex_count == 3
+        assert epli.node_count == 0 and bcp.store.vertex_count == 3
         wid = Bcp.phase2_score([b1, b2], scorer=lambda b: -b.id)     # b1 wins
         bcp.phase3_accumulate(b1)
-        assert epsl.node_count == 2 and not epsl.has_vertex(lose)
+        assert epli.node_count == 2 and not epli.has_vertex(lose)
         bcp.phase5_prune([b1, b2], wid)
         assert bcp.total_pruned == 1 and bcp.prune_log.contains(b2.branch_hash())
         assert bcp.store.get_vertex(lose) is None                    # collected
@@ -2983,7 +2932,7 @@ def _run_tests():
     test("only_the_winner_is_indexed_losers_pruned", t_speculative_branches)
 
     def t_gc_keeps_committed():
-        bcp, epsl = mk()
+        bcp, epli = mk()
         x, y = H("gx"), H("gy")
         bcp.write_direct([x], [y], 0)                                # y is committed
         b = Branch(id=64, epoch=0)                                   # 64 & 63 == 0: same mask bit
@@ -3005,7 +2954,7 @@ def _run_tests():
     test("prune_log_roots_are_anchored", t_prune_roots_anchored)
 
     def t_branch_spanning_epochs():
-        bcp, epsl = mk(epoch_size=2)
+        bcp, epli = mk(epoch_size=2)
         b = Branch(id=5, epoch=0)
         for i in range(5):
             b.event_hashes += bcp.phase1_write([H(f"m{i}")], [H(f"m{i + 1}")], 5)
@@ -3017,10 +2966,10 @@ def _run_tests():
     def t_replay_from_payloads():
         """Anyone holding the epoch payloads can rebuild the index and
         recompute every anchored root."""
-        bcp, epsl = mk(epoch_size=16)
+        bcp, epli = mk(epoch_size=16)
         AeTpcc(seed=3, beta=2).run(bcp, 120)
         bcp.flush_epoch()
-        rebuilt = Epsl()
+        rebuilt = Epli()
         for cm in bcp.commits:
             e, root, events = decode_blob(bcp._blob.payload(cm.epoch))
             assert e == cm.epoch and root == cm.root
@@ -3033,7 +2982,7 @@ def _run_tests():
     print("\n── BranchManager / LineageHook " + "─" * 27)
 
     def t_branch_context_records():
-        bcp, epsl = mk(epoch_size=2)
+        bcp, epli = mk(epoch_size=2)
         mgr = BranchManager(bcp, beta=2)
         with mgr.new_step() as step:
             for b in step.branches:
@@ -3042,25 +2991,25 @@ def _run_tests():
                     ctx.record_target(H(f"decision-{b.id}"))
                     ctx.set_score(float(b.id))
             wid = step.commit_winner()
-        assert wid == 1 and epsl.node_count == 2 and bcp.total_pruned == 1
+        assert wid == 1 and epli.node_count == 2 and bcp.total_pruned == 1
     test("branch_manager_step", t_branch_context_records)
 
     def t_hook():
-        bcp, epsl = mk()
+        bcp, epli = mk()
         hook = LineageHook(bcp, branch_id=0)
         hook.on_tool_call("run1", "get_price", {"symbol": "ETH"})
         hook.on_tool_result("run1", "get_price", {"price": 2000})
-        assert epsl.node_count == 2 and epsl.edge_count == 1
+        assert epli.node_count == 2 and epli.edge_count == 1
         out = hook.wrap_node("n", lambda s: {"r": s.get("x", 0) + 1})({"x": 5})
-        assert out["r"] == 6 and epsl.node_count == 4
+        assert out["r"] == 6 and epli.node_count == 4
     test("lineage_hook_records_tool_calls", t_hook)
 
     # ── LineageService ────────────────────────────────────────────────────
     print("\n── LineageService " + "─" * 40)
 
     def t_service():
-        bcp, epsl = mk(epoch_size=2)
-        svc = LineageService(epsl, bcp)
+        bcp, epli = mk(epoch_size=2)
+        svc = LineageService(epli, bcp)
         oracle, decision, order = H("ETH:2050"), H("buy:1ETH"), H("order:123")
         w = svc.write_lineage(WriteRequest([oracle], [decision]))
         assert w.new_vertices == 2 and w.epoch == 0
@@ -3081,8 +3030,8 @@ def _run_tests():
     test("service_write_query_verify", t_service)
 
     def t_service_unsealed():
-        bcp, epsl = mk(epoch_size=512)
-        svc = LineageService(epsl, bcp)
+        bcp, epli = mk(epoch_size=512)
+        svc = LineageService(epli, bcp)
         svc.write_lineage(WriteRequest([H("in")], [H("out")]))
         resp = svc.query_bl(QueryRequest(H("out")))
         assert resp.hashes == [] and not resp.verified and not resp.anchored
@@ -3128,9 +3077,9 @@ def _run_tests():
     test("aetpcc_event_shapes_and_versions", t_aetpcc_schema)
 
     def t_aetpcc_run():
-        bcp, epsl = mk(epoch_size=64)
+        bcp, epli = mk(epoch_size=64)
         stats = AeTpcc(seed=7, beta=4).run(bcp, n_events=200)
-        assert stats["n_events"] == 200 and stats["epsl_nodes"] > 0
+        assert stats["n_events"] == 200 and stats["epli_nodes"] > 0
         assert stats["tx_counts"]["AgentStep"] == 80 and stats["pruned"] == 60
         assert stats["commits"] == 220 // 64
     test("aetpcc_run_through_bcp", t_aetpcc_run)

@@ -47,7 +47,7 @@ _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 
 from evm_lineage import (                                    # noqa: E402
-    AeTpcc, Bcp, BlobPipeline, Branch, Epsl, LineageService, QueryRequest,
+    AeTpcc, Bcp, BlobPipeline, Branch, Epli, LineageService, QueryRequest,
     WriteRequest, blobs_needed, cost_per_event_usd, expected_commit_latency_s,
     fits_one_transaction, verify_query, BLOB_GAS_PER_BLOB, BLOB_HEADER_SIZE,
 )
@@ -76,9 +76,9 @@ def _stats(xs: List[float]) -> Dict[str, float]:
             "mean": round(sum(s) / n, 4)}
 
 
-def _make(epoch_size: int) -> Tuple[Bcp, Epsl]:
-    epsl = Epsl()
-    return Bcp(epsl, BlobPipeline(), epoch_size=epoch_size), epsl
+def _make(epoch_size: int) -> Tuple[Bcp, Epli]:
+    epli = Epli()
+    return Bcp(epli, BlobPipeline(), epoch_size=epoch_size), epli
 
 
 def _drive(bcp: Bcp, wl: AeTpcc, n_tx: int, beta: int
@@ -122,13 +122,13 @@ def gen_latency(n_tx: int, seed: int) -> None:
     print("\n[latency] write and verified-query latency vs epoch size w (beta = 4)")
     rows = []
     for w in (64, 128, 256, 512, 1024):
-        bcp, epsl = _make(w)
+        bcp, epli = _make(w)
         wl = AeTpcc(seed=seed, beta=4)
         tx_lat, step_lat, outputs = _drive(bcp, wl, n_tx, 4)
-        svc = LineageService(epsl, bcp)
+        svc = LineageService(epli, bcp)
         rng = random.Random(seed + w)
         sample = rng.sample(outputs, min(200, len(outputs)))
-        latest = epsl.latest_sealed
+        latest = epli.latest_sealed
         past = max(0, latest - 3)
         lat = {"BL": [], "FI": [], "TS": []}
         anchored = total = 0
@@ -145,7 +145,7 @@ def gen_latency(n_tx: int, seed: int) -> None:
         ws, ss = _stats(tx_lat), _stats(step_lat)
         rows.append({
             "epoch_size_w": w, "tx": n_tx, "epochs": bcp.committed_epochs,
-            "vertices": epsl.node_count, "edges": epsl.edge_count,
+            "vertices": epli.node_count, "edges": epli.edge_count,
             "write_p50_ms": ws["p50"], "write_p99_ms": ws["p99"],
             "step_p50_ms": ss["p50"], "step_p99_ms": ss["p99"],
             **{f"{k.lower()}2_p50_ms": _stats(v)["p50"] for k, v in lat.items()},
@@ -164,16 +164,16 @@ def gen_dag_shape(n_tx: int, seed: int) -> None:
     print("\n[dag-shape] graph shape and pruning vs beta (w = 512)")
     rows = []
     for beta in (1, 2, 4, 8):
-        bcp, epsl = _make(512)
+        bcp, epli = _make(512)
         wl = AeTpcc(seed=seed, beta=beta)
         _drive(bcp, wl, n_tx, beta)
-        nodes = list(epsl._nodes.values())
+        nodes = list(epli._nodes.values())
         fan_in = [len(n.bwd.members) for n in nodes]
         fan_out = [len(n.fwd.members) for n in nodes]
         subs = bcp._blob.submissions
         rows.append({
             "beta": beta, "tx": n_tx, "epochs": bcp.committed_epochs,
-            "index_vertices": len(nodes), "index_edges": epsl.edge_count,
+            "index_vertices": len(nodes), "index_edges": epli.edge_count,
             "avg_fan_in": round(sum(fan_in) / len(nodes), 2),
             "max_fan_in": max(fan_in), "max_fan_out": max(fan_out),
             "store_vertices": bcp.store.vertex_count,
@@ -190,8 +190,8 @@ def gen_dag_shape(n_tx: int, seed: int) -> None:
 
 def gen_throughput(n_tx: int, seed: int) -> None:
     print("\n[throughput] WriteLineage through the service (w = 512)")
-    bcp, epsl = _make(512)
-    svc = LineageService(epsl, bcp)
+    bcp, epli = _make(512)
+    svc = LineageService(epli, bcp)
     wl = AeTpcc(seed=seed, beta=1)
     lat = []
     t_all = time.perf_counter()
@@ -204,7 +204,7 @@ def gen_throughput(n_tx: int, seed: int) -> None:
     s = _stats(lat)
     row = {"tx": n_tx, "wall_s": round(wall, 3), "events_per_s": round(n_tx / wall, 1),
            "write_p50_ms": s["p50"], "write_p99_ms": s["p99"],
-           "epochs": bcp.committed_epochs, "vertices": epsl.node_count}
+           "epochs": bcp.committed_epochs, "vertices": epli.node_count}
     print(f"  {row['events_per_s']} events/s (Python reference)")
     _write("throughput", [row])
 
@@ -215,35 +215,35 @@ def gen_proof_size(seed: int) -> None:
     print("\n[proof-size] proof size, generation and verification vs index size")
     rows = []
     for n_target in (1_000, 4_000, 16_000):
-        epsl = Epsl()
+        epli = Epli()
         rng = random.Random(seed + n_target)
         heads: Dict[int, bytes] = {}
         for depth in (10, 50, 100):                  # chains of that many vertices
             prev = None
             for _ in range(depth):
                 h = rng.randbytes(32)
-                epsl.insert([prev] if prev else [], [h])
+                epli.insert([prev] if prev else [], [h])
                 prev = h
             heads[depth] = prev
-        while epsl.node_count < n_target:            # filler vertices
-            epsl.insert([], [rng.randbytes(32)])
-        root = epsl.seal().root
+        while epli.node_count < n_target:            # filler vertices
+            epli.insert([], [rng.randbytes(32)])
+        root = epli.seal().root
         for depth, head in heads.items():
             t0 = time.perf_counter()
-            res = epsl.query_bl(head)
+            res = epli.query_bl(head)
             gen_ms = (time.perf_counter() - t0) * 1000
             t0 = time.perf_counter()
             ok = verify_query(res.proof, root)
             ver_ms = (time.perf_counter() - t0) * 1000
             assert ok == res.hashes
             rows.append({
-                "vertices": epsl.node_count, "result_size": len(res.hashes),
+                "vertices": epli.node_count, "result_size": len(res.hashes),
                 "path_hashes": res.proof.path_hashes,
                 "path_hashes_per_vertex": round(res.proof.path_hashes / len(res.hashes), 1),
                 "proof_bytes": res.proof.byte_size,
                 "generate_ms": round(gen_ms, 3), "verify_ms": round(ver_ms, 3),
             })
-            print(f"  n={epsl.node_count:6d}  |R|={len(res.hashes):3d}  "
+            print(f"  n={epli.node_count:6d}  |R|={len(res.hashes):3d}  "
                   f"{res.proof.byte_size:7d} B  {rows[-1]['path_hashes_per_vertex']} hashes/vertex")
     _write("proof_size", rows)
 

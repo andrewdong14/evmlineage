@@ -60,7 +60,7 @@ pub fn replay_query(payloads: &[Vec<u8>], origin: &VertexHash, forward: bool,
 mod tests {
     use super::*;
     use crate::blob::{encode_blob, Codec, Event};
-    use crate::epsl::Epsl;
+    use crate::epli::Epli;
     use crate::sha256;
     use std::collections::HashSet;
 
@@ -71,17 +71,17 @@ mod tests {
             vec![(vec![h("a")], vec![h("b")]), (vec![h("b"), h("x")], vec![h("c")])],
             vec![(vec![h("c")], vec![h("d"), h("e")]), (vec![h("a")], vec![h("e")])],
         ];
-        let epsl = Epsl::default();
+        let epli = Epli::default();
         let mut payloads = Vec::new();
         for (i, evs) in epochs.iter().enumerate() {
-            for (s, t) in evs { epsl.insert(s, t); }
-            let er = epsl.seal();
+            for (s, t) in evs { epli.insert(s, t); }
+            let er = epli.seal();
             payloads.push(encode_blob(i as u64, &er.root, evs, Codec::Raw));
         }
         for (origin, fwd, e, d) in [(h("e"), false, 1, None), (h("a"), true, 1, Some(2)),
                                     (h("c"), false, 0, None), (h("a"), true, 0, None)] {
             let kind = if fwd { crate::QueryKind::Fi } else { crate::QueryKind::Bl };
-            let want: HashSet<_> = epsl.query(&origin, kind, Some(e), d, false).unwrap()
+            let want: HashSet<_> = epli.query(&origin, kind, Some(e), d, false).unwrap()
                 .hashes.into_iter().collect();
             let got: HashSet<_> = replay_query(&payloads, &origin, fwd, e, d).unwrap()
                 .into_iter().collect();

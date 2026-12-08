@@ -3,14 +3,14 @@
 use std::sync::Arc;
 
 use lineage_engine::{
-    sha256, verify_query, Bcp, BcpConfig, BlobPipeline, Branch, Epsl, EpslConfig, LineageStore,
+    sha256, verify_query, Bcp, BcpConfig, BlobPipeline, Branch, Epli, EpliConfig, LineageStore,
 };
 
 fn main() {
     let store = Arc::new(LineageStore::new());
-    let epsl  = Arc::new(Epsl::new(EpslConfig::default()));
+    let epli  = Arc::new(Epli::new(EpliConfig::default()));
     let blob  = Arc::new(BlobPipeline::new_dry());
-    let bcp   = Bcp::new(Arc::clone(&epsl), Arc::clone(&store), blob,
+    let bcp   = Bcp::new(Arc::clone(&epli), Arc::clone(&store), blob,
                          BcpConfig { epoch_size: 4, prune_batch: 4, ..Default::default() });
 
     println!("=== EVM-Lineage engine demo ===");
@@ -42,12 +42,12 @@ fn main() {
     bcp.flush_epoch();
     bcp.flush_prune_log();
 
-    let res = epsl.query_bl(&last, None, None).expect("sealed epoch");
+    let res = epli.query_bl(&last, None, None).expect("sealed epoch");
     let proof = res.proof.expect("proof");
     let onchain = bcp.anchor.epoch_root(proof.epoch).expect("root anchored");
     let verified = verify_query(&proof, &onchain);
     println!("epochs committed:   {}", bcp.committed_epochs());
-    println!("index vertices:     {}", epsl.node_count());
+    println!("index vertices:     {}", epli.node_count());
     println!("branches pruned:    {}", bcp.total_pruned());
     println!("BL(last decision):  {} vertices, proof {} bytes, verifies against anchor: {}",
              res.hashes.len(), proof.byte_size(), verified.as_ref() == Some(&res.hashes));

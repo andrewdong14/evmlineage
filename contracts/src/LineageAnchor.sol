@@ -6,7 +6,7 @@ pragma solidity ^0.8.24;
 // runs = 200 (see foundry.toml).
 //
 // Operations
-//   commitRoot        anchor the EPSL root of an epoch and the commitment to
+//   commitRoot        anchor the EPLI root of an epoch and the commitment to
 //                     its payload (the versioned blob hash when the commit
 //                     transaction carries the payload as blobs)
 //   verifyProof       membership of a leaf under an epoch root
@@ -166,8 +166,8 @@ contract LineageAnchor {
 
     // ── Epoch roots ──────────────────────────────────────────────────────
 
-    /// @notice Anchor the EPSL root of `epoch` and the commitment to its payload.
-    /// @param  root      EPSL root after sealing `epoch` (Invariant I1).
+    /// @notice Anchor the EPLI root of `epoch` and the commitment to its payload.
+    /// @param  root      EPLI root after sealing `epoch` (Invariant I1).
     /// @param  epoch     Must equal latestEpoch + 1 (Invariant I2).
     /// @param  blobHash  Commitment to the epoch payload. If the transaction
     ///                   carries blobs, it must be the versioned hash of the

@@ -5,7 +5,7 @@
     "mem_total_gib": 7.836,
     "rayon_threads": 2
   },
-  "ns_per_pair_hash": 350.023,
+  "ns_per_pair_hash": 333.053,
   "pair_hashes": 2000000,
-  "pair_hashes_per_s": 2856951.176
+  "pair_hashes_per_s": 3002526.972
 }

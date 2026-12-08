@@ -1,7 +1,12 @@
-// src/skiplist.rs — persistent authenticated skip list
+// src/skiplist.rs — persistent authenticated skip list (evaluation baseline)
+//
+// The membership structure of earlier versions of the index, kept as a
+// baseline: `bench trie` feeds it the leaf writes of every seal and
+// compares it with the Merkle Patricia trie (src/trie.rs) that the index
+// uses now. Nothing in the engine, the proofs or the contract uses it.
 //
 // The construction of Goodrich and Tamassia (commutative hashing) with two
-// changes that the EPSL needs:
+// changes that a versioned index needs:
 //
 //   * levels are a deterministic function of the key, so the list — and its
 //     root label — depend only on the set of (key, leaf) pairs;
@@ -39,13 +44,24 @@ use crate::{hash_pair, keccak256};
 
 static LIVE_NODES: AtomicI64 = AtomicI64::new(0);
 
+/// Highest skip-list level.
+pub const L_MAX: u8 = 31;
+
+/// Deterministic level of key `h`: trailing zero bits of h (big-endian),
+/// capped at L_MAX. The low-order end is used on purpose: the list is
+/// ordered by h, so high-order bits would give neighbours equal levels.
+pub fn skip_level(h: &VertexHash) -> u8 {
+    let v = u32::from_be_bytes([h[28], h[29], h[30], h[31]]);
+    if v == 0 { L_MAX } else { (v.trailing_zeros() as u8).min(L_MAX) }
+}
+
 /// Skip-list nodes currently alive in this process (benchmark counter).
 pub fn live_nodes() -> i64 { LIVE_NODES.load(Ordering::Relaxed) }
 
 /// Leaf value of the sentinel tower; also the root of the empty list.
 pub fn sentinel_leaf() -> VertexHash {
     static S: OnceLock<VertexHash> = OnceLock::new();
-    *S.get_or_init(|| keccak256(b"EVM-Lineage/EPSL/sentinel"))
+    *S.get_or_init(|| keccak256(b"EVM-Lineage/EPLI/sentinel"))
 }
 
 pub struct SlNode {
@@ -223,7 +239,7 @@ pub fn keys(root: &Link) -> Vec<VertexHash> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epsl::skip_level;
+    use super::skip_level;
     use crate::sha256;
 
     fn h(s: &str) -> VertexHash { sha256(s.as_bytes()) }
