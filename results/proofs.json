@@ -1,0 +1,76 @@
+{
+  "params": {
+    "events": 1000000,
+    "queries": 300,
+    "retain": 8,
+    "seed": 42,
+    "w": 512
+  },
+  "rows": [
+    {
+      "distinct_path_hashes_per_entry": 20.563,
+      "entries_mean": 7.673,
+      "multiproof_bytes_median": 5267.0,
+      "multiproof_bytes_total": 2226946,
+      "neighbour_bytes_per_entry": 216.619,
+      "other_bytes_per_entry": 92.748,
+      "path_bytes_per_entry": 732.247,
+      "path_hashes_per_entry": 22.883,
+      "path_share": 0.703,
+      "proof_bytes_median": 5459.0,
+      "proof_bytes_total": 2397794,
+      "query": "BL-2",
+      "samples": 300,
+      "saving_share": 0.071
+    },
+    {
+      "distinct_path_hashes_per_entry": 17.8,
+      "entries_mean": 51.38,
+      "multiproof_bytes_median": 28122.0,
+      "multiproof_bytes_total": 12966994,
+      "neighbour_bytes_per_entry": 186.505,
+      "other_bytes_per_entry": 85.152,
+      "path_bytes_per_entry": 733.154,
+      "path_hashes_per_entry": 22.911,
+      "path_share": 0.73,
+      "proof_bytes_median": 31930.0,
+      "proof_bytes_total": 15488146,
+      "query": "BL-3",
+      "samples": 300,
+      "saving_share": 0.163
+    },
+    {
+      "distinct_path_hashes_per_entry": 15.371,
+      "entries_mean": 278.75,
+      "multiproof_bytes_median": 136334.0,
+      "multiproof_bytes_total": 63730841,
+      "neighbour_bytes_per_entry": 186.037,
+      "other_bytes_per_entry": 84.188,
+      "path_bytes_per_entry": 732.983,
+      "path_hashes_per_entry": 22.906,
+      "path_share": 0.731,
+      "proof_bytes_median": 170542.0,
+      "proof_bytes_total": 83893241,
+      "query": "BL-4",
+      "samples": 300,
+      "saving_share": 0.24
+    },
+    {
+      "distinct_path_hashes_per_entry": 12.108,
+      "entries_mean": 460.027,
+      "multiproof_bytes_median": 10768.0,
+      "multiproof_bytes_total": 96947600,
+      "neighbour_bytes_per_entry": 227.663,
+      "other_bytes_per_entry": 87.368,
+      "path_bytes_per_entry": 732.959,
+      "path_hashes_per_entry": 22.905,
+      "path_share": 0.699,
+      "proof_bytes_median": 12016.0,
+      "proof_bytes_total": 144631024,
+      "query": "FI-2",
+      "samples": 300,
+      "saving_share": 0.33
+    }
+  ],
+  "vertices": 6252430
+}

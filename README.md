@@ -273,6 +273,10 @@ cargo run --release --bin bench -- index   --events 1000000 --replay-max 0 --out
 cargo run --release --bin bench -- index   --events 300032 --replay-max 300032 --out ../results/replay
 # Membership-structure baseline: the same leaf writes into an authenticated skip list
 cargo run --release --bin bench -- trie    --events 1000000 --out ../results
+# Composition of query proofs and what a multiproof would save (sizes only)
+cargo run --release --bin bench -- proofs  --events 1000000 --out ../results
+# One workload or system parameter varied at a time
+cargo run --release --bin bench -- sensitivity --events 100000 --out ../results
 cargo run --release --bin bench -- retain  --out ../results
 cargo run --release --bin bench -- write   --tx 200000 --out ../results
 cargo run --release --bin bench -- payload --tx 200000 --out ../results

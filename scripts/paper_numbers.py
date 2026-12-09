@@ -2,7 +2,7 @@
 """
 paper_numbers.py — turn the measurements in results/ into LaTeX macros.
 
-Reads   results/index.json, index_run*.json, index_replay.json, trie.json, sensitivity.json, retain.json,
+Reads   results/index.json, index_run*.json, index_replay.json, trie.json, sensitivity.json, proofs.json, retain.json,
         write.json, payload.json, hash.json, gas-report.json,
         devnet-report.json, toolchain.json
 Writes  results/results.tex   (\\input by the paper)
@@ -137,6 +137,7 @@ def main():
     M["GasCommitProxy"] = num(gas["proxy_commit_steady"])
     M["GasCommitMultisig"] = num(gas["multisig_total"])
     M["GasPrune"] = num(gas["prune_steady"])
+    M["GasPerPrunedBranch"] = f"{gas['prune_steady'] / 4096:.0f}"      # 4,096 entries per batch
     M["GasSlash"] = num(gas["slash_two_paths_of_30"])
     M["GasPerEvent"] = num(commit / w)
     M["GasPerEventMultisig"] = num(gas["multisig_total"] / w)
@@ -182,11 +183,11 @@ def main():
     for r in payload["rows"]:
         blobs = math.ceil(r["blobs_per_epoch_mean"] - 1e-9)
         worst = math.ceil(r["payload_bytes_per_epoch_max"] / BLOB_USABLE_BYTES)
-        mark = "" if worst <= MAX_BLOBS_PER_TX else "$^{\\dagger}$"
+        over = worst > MAX_BLOBS_PER_TX        # shown in parentheses: does not fit one transaction
         if worst <= MAX_BLOBS_PER_TX:
             fits.append(r)
         line = (f"{num(r['w'])} & {num(commit / r['w'])} & "
-                f"{kb(r['payload_bytes_per_epoch_mean'])} & {blobs}{mark} & "
+                f"{kb(r['payload_bytes_per_epoch_mean'])} & {f'({blobs})' if over else blobs} & "
                 f"{num(r['blobs_per_epoch_mean'] * 131072 / r['w'])} & {r['w'] / 100:g}")
         if r["w"] == w:
             line = " & ".join(f"\\textbf{{{c.strip()}}}" for c in line.split("&"))
@@ -331,6 +332,16 @@ def main():
     M["ReplayOursMs"] = ms(ours["prove_ms_median"])
     M["ReplayRatio"] = sig(big["replay_bl2_ms_median"] / ours["prove_ms_median"], 2)
     M["ReplayUsPerEvent"] = f"{big['replay_bl2_ms_median'] * 1e3 / big['events']:.1f}"
+
+    # ── composition of query proofs, and what a multiproof would save ───
+    proofs = {r["query"]: r for r in load("proofs.json")["rows"]}
+    p3 = proofs["BL-3"]
+    M["ProofPathBytes"] = f"{p3['path_bytes_per_entry']:.0f}"
+    M["ProofNbrBytes"] = f"{p3['neighbour_bytes_per_entry']:.0f}"
+    M["ProofOtherBytes"] = f"{p3['other_bytes_per_entry']:.0f}"
+    M["ProofPathSharePct"] = f"{100 * p3['path_share']:.0f}"
+    for key, q in (("BLtwo", "BL-2"), ("BLthree", "BL-3"), ("BLfour", "BL-4"), ("FItwo", "FI-2")):
+        M["MultiSaving" + key] = f"{100 * proofs[q]['saving_share']:.0f}"
 
     # ── sensitivity to workload and epoch size ──────────────────────────
     sens = load("sensitivity.json")

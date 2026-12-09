@@ -35,6 +35,13 @@
 //       hashes and time per touched record, path length, time and proof
 //       bytes per expanded record. Writes sensitivity.json.
 //
+//   bench proofs  [--events N] [--w W] [--queries Q] [--out DIR]
+//       What query proofs consist of, and what a multiproof would save:
+//       per query type, the bytes of the records, of the neighbour lists
+//       and of the membership paths, and the proof size if every distinct
+//       path label were sent once. Sizes only, so the output does not
+//       depend on the machine. Writes proofs.json.
+//
 //   bench fixture [--warmup N] [--count N] [--out DIR]
 //       Sample of committed events for the on-chain gas baselines.
 //
@@ -527,6 +534,89 @@ fn bench_payload(args: &[String]) {
 /// Cost of keeping sealed versions readable: the same run with different
 /// retention windows; the difference in live skip-list nodes is the price
 /// of the extra versions.
+// ── proofs: composition of query proofs and the saving of a multiproof ───────
+
+fn bench_proofs(args: &[String]) {
+    use std::collections::HashSet;
+    let n_events = arg_u64(args, "--events", 100_000);
+    let w        = arg_u64(args, "--w", 512) as usize;
+    let n_query  = arg_u64(args, "--queries", 300) as usize;
+    let seed     = arg_u64(args, "--seed", 42);
+    let out      = arg(args, "--out").unwrap_or_else(|| "results".into());
+
+    let epli = Epli::new(EpliConfig { retain: Some(8) });
+    let mut stream = Committed::new(seed);
+    let mut recent: VecDeque<WlEvent> = VecDeque::new();
+    let (mut committed, mut latest) = (0u64, 0u64);
+    while committed < n_events {
+        let batch: Vec<WlEvent> = (0..w.min((n_events - committed) as usize))
+            .map(|_| stream.next()).collect();
+        for ev in &batch { epli.insert(&ev.sources, &ev.targets); }
+        latest = epli.seal().epoch;
+        committed += batch.len() as u64;
+        for ev in batch { recent.push_back(ev); }
+        while recent.len() > 4 * w { recent.pop_front(); }
+    }
+    let root = epli.get_epoch_root(latest).unwrap().root;
+    let mut pick = lineage_engine::workload::Rng::new(seed ^ 0x5EED);
+    let evs: Vec<&WlEvent> = recent.iter().collect();
+    let (mut bl, mut fi) = (Vec::new(), Vec::new());
+    for _ in 0..n_query {
+        let e = evs[pick.below(evs.len() as u64) as usize];
+        bl.push(e.targets[pick.below(e.targets.len() as u64) as usize]);
+        let e = evs[pick.below(evs.len() as u64) as usize];
+        fi.push(e.sources[pick.below(e.sources.len() as u64) as usize]);
+    }
+    let mut rows = Vec::new();
+    for (label, kind, depth, origins) in [("BL-2", QueryKind::Bl, 2u32, &bl), ("BL-3", QueryKind::Bl, 3, &bl),
+                                          ("BL-4", QueryKind::Bl, 4, &bl), ("FI-2", QueryKind::Fi, 2, &fi)] {
+        // sums over all sampled queries
+        let (mut total, mut multi, mut entries) = (0u64, 0u64, 0u64);
+        let (mut path_b, mut nbr_b, mut fixed_b) = (0u64, 0u64, 0u64);
+        let (mut hashes, mut distinct) = (0u64, 0u64);
+        let (mut sizes, mut multis) = (Vec::new(), Vec::new());
+        for o in origins.iter() {
+            let res = epli.query(o, kind, Some(latest), Some(depth), true).expect("sealed epoch");
+            let Some(proof) = res.proof else { continue };
+            assert_eq!(verify_query(&proof, &root).as_ref(), Some(&res.hashes));
+            let bytes = proof.byte_size() as u64;
+            let mut seen: HashSet<VertexHash> = HashSet::new();
+            let (mut ph, mut nb) = (0u64, 0u64);
+            for en in &proof.entries {
+                ph += en.path.len() as u64;
+                for h in &en.path { seen.insert(*h); }
+                nb += en.groups.iter().map(|(_, v)| v.len() as u64).sum::<u64>();
+            }
+            let dup = ph - seen.len() as u64;
+            total += bytes; multi += bytes - 32 * dup; entries += proof.entries.len() as u64;
+            path_b += 32 * ph; nbr_b += 32 * nb; fixed_b += bytes - 32 * ph - 32 * nb;
+            hashes += ph; distinct += seen.len() as u64;
+            sizes.push(bytes as f64); multis.push((bytes - 32 * dup) as f64);
+        }
+        let e = entries.max(1) as f64;
+        let row = json!({
+            "query": label, "samples": sizes.len(), "entries_mean": r3(e / sizes.len().max(1) as f64),
+            "proof_bytes_median": pct(&sorted(sizes), 50.0),
+            "multiproof_bytes_median": pct(&sorted(multis), 50.0),
+            "proof_bytes_total": total, "multiproof_bytes_total": multi,
+            "saving_share": r3(1.0 - multi as f64 / total as f64),
+            "path_share": r3(path_b as f64 / total as f64),
+            "path_bytes_per_entry": r3(path_b as f64 / e),
+            "neighbour_bytes_per_entry": r3(nbr_b as f64 / e),
+            "other_bytes_per_entry": r3(fixed_b as f64 / e),
+            "path_hashes_per_entry": r3(hashes as f64 / e),
+            "distinct_path_hashes_per_entry": r3(distinct as f64 / e),
+        });
+        eprintln!("{label}: {:.0} B per entry in paths, {:.0}% of the proof saved by sending each label once",
+                  path_b as f64 / e, 100.0 * (1.0 - multi as f64 / total as f64));
+        rows.push(row);
+    }
+    write_json(&out, "proofs.json", &json!({
+        "params": { "events": n_events, "w": w, "queries": n_query, "seed": seed, "retain": 8 },
+        "vertices": epli.node_count(), "rows": rows,
+    }));
+}
+
 // ── sensitivity: do the unit costs depend on the workload? ───────────────────
 
 fn bench_sensitivity(args: &[String]) {
@@ -807,10 +897,11 @@ fn main() {
         Some("retain")  => bench_retain(&args),
         Some("trie")    => bench_trie(&args),
         Some("sensitivity") => bench_sensitivity(&args),
+        Some("proofs")  => bench_proofs(&args),
         Some("fixture") => bench_fixture(&args),
         Some("hash")    => bench_hash(&args),
         _ => {
-            eprintln!("usage: bench <index|write|payload|retain|trie|sensitivity|fixture|hash> [options]  (see the header of src/bin/bench.rs)");
+            eprintln!("usage: bench <index|write|payload|retain|trie|sensitivity|proofs|fixture|hash> [options]  (see the header of src/bin/bench.rs)");
             std::process::exit(2);
         }
     }

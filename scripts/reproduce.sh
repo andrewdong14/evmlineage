@@ -54,6 +54,9 @@ rmdir results/replay
 # Membership-structure comparison: the same leaf writes into an authenticated skip list.
 $BENCH trie --events "$EVENTS" --checkpoints "$CHECKPOINTS" --retain 8 --out results
 
+# Composition of query proofs and the saving of a multiproof (sizes only).
+$BENCH proofs --events "$EVENTS" --out results
+
 # Sensitivity of the unit costs to workload parameters and to the epoch size.
 $BENCH sensitivity --events "$RETAIN_EVENTS" --out results
 

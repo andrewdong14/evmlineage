@@ -61,7 +61,7 @@ These are differences between a deployment and this code. The paper
 describes them as limitations.
 
 * **Memory only, one process.** No durable store, replication or network
-  API. The whole index must fit in memory (about 590 bytes per vertex at one
+  API. The whole index must fit in memory (about 480 bytes per vertex at one
   million events).
 * **No live blob submission.** `BlobPipeline` only has the dry-run mode
   (commitment = SHA-256 of the payload). `scripts/devnet_gas.py` shows the
@@ -81,8 +81,15 @@ describes them as limitations.
   the Rust engine panics; there is no retry or write-ahead log.
 * **One global lock** per index; no concurrency benchmark.
 * **Proxy and multisig** are minimal examples.
-* **Levels are not salted**: an adversary who chooses item contents can
-  skew them.
+* **Trie keys are not salted**: an adversary who chooses item contents can
+  grind keys that share a long prefix with another key and lengthen its
+  path.
+* **No multiproofs, no paging.** Every entry of a query proof carries its
+  own membership path, and `verify_query` checks a whole proof.
+  `bench proofs` only counts what sending each distinct path label once
+  would save (`results/proofs.json`).
+* **Prune-log digests are not salted.** The digest of a discarded branch
+  hides it only if its content is hard to guess.
 
 ---
 

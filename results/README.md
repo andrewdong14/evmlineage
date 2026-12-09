@@ -15,6 +15,7 @@ RUNS=3 scripts/reproduce.sh
 | `index_run1.json` … `index_run3.json` | the same command, once per run | Every repetition of the index run. Only the sealing time at the largest size is read from them, for the run-to-run spread |
 | `index_replay.json` | `bench index --events 300032 --replay-max 300032` | A shorter run of the same event stream that keeps the epoch payloads, with the replay baseline (answering a query from the payloads). Only the `replay_bl2_ms_median` values are used from this file |
 | `trie.json` | `bench trie --events 1000000` | Membership-structure comparison: every seal's leaf writes applied to the index's Merkle Patricia trie and to an authenticated skip list; time, hashes, new nodes, path length |
+| `proofs.json` | `bench proofs --events 1000000` | Composition of query proofs (bytes of paths, neighbour lists and the rest per entry) and the size if every distinct path label were sent once. Sizes only: identical on every machine |
 | `sensitivity.json` | `bench sensitivity --events 100000` | One workload or system parameter varied at a time (warehouses, transactions per agent step, epoch size): graph shape and unit costs of sealing and of a two-hop query |
 | `retain.json` | `bench retain --events 100000` | Trie nodes alive for retention windows of 1 to 32 versions |
 | `write.json` | `bench write --tx 200000` | Full Branch Commit Protocol with the speculative store, for 1, 2, 4 and 8 branches per decision step |

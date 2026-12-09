@@ -65,6 +65,7 @@
 \newcommand{\rGasCommitProxy}{110\,049}
 \newcommand{\rGasPerEvent}{205}
 \newcommand{\rGasPerEventMultisig}{1\,026}
+\newcommand{\rGasPerPrunedBranch}{14}
 \newcommand{\rGasPrune}{58\,573}
 \newcommand{\rGasRatioAnchor}{225}
 \newcommand{\rGasRatioFull}{7\,500}
@@ -82,12 +83,16 @@
 \newcommand{\rInsertUs}{7.6}
 \newcommand{\rKBPerExpanded}{1.0}
 \newcommand{\rLocPython}{3\,129}
-\newcommand{\rLocRust}{4\,445}
+\newcommand{\rLocRust}{4\,536}
 \newcommand{\rLocSolidity}{544}
 \newcommand{\rMBPerVersion}{4}
 \newcommand{\rMaxBlobsPerTx}{6}
 \newcommand{\rMaxEventsPerTx}{1\,700}
 \newcommand{\rMemGB}{8}
+\newcommand{\rMultiSavingBLfour}{24}
+\newcommand{\rMultiSavingBLthree}{16}
+\newcommand{\rMultiSavingBLtwo}{7}
+\newcommand{\rMultiSavingFItwo}{33}
 \newcommand{\rNodeBytes}{88}
 \newcommand{\rNodesPerVersionK}{43}
 \newcommand{\rNodesPerVertex}{2.06}
@@ -102,6 +107,10 @@
 \newcommand{\rPlotReplay}{(1024,3.22) (3072,10.52) (10240,32.83) (30208,123.51) (100352,525.26) (300032,1539.91)}
 \newcommand{\rPlotSealFlat}{(11212,4.8) (32484,10.7) (99672,33.3) (269023,89.5) (785883,274.4) (2084830,877.7) (6252430,2258.2)}
 \newcommand{\rPlotSealSkip}{(11212,21.9) (32484,22.3) (99672,31.2) (269023,52.7) (785883,75.8) (2084830,103.9) (6252430,153.0)}
+\newcommand{\rProofNbrBytes}{187}
+\newcommand{\rProofOtherBytes}{85}
+\newcommand{\rProofPathBytes}{733}
+\newcommand{\rProofPathSharePct}{73}
 \newcommand{\rPrunedMax}{140\,000}
 \newcommand{\rQuerySamples}{300}
 \newcommand{\rRateMax}{3\,300}
@@ -120,7 +129,7 @@
 256 & 410 & 104 & 1 & 512 & 2.56 \\
 \textbf{512} & \textbf{205} & \textbf{204} & \textbf{2} & \textbf{512} & \textbf{5.12} \\
 1\,024 & 103 & 400 & 4 & 512 & 10.24 \\
-2\,048 & 51 & 781 & 7$^{\dagger}$ & 446 & 20.48 \\}
+2\,048 & 51 & 781 & (7) & 446 & 20.48 \\}
 \newcommand{\rRowsGas}{\texttt{commitRoot} & 105\,080 \\
 \texttt{commitRoot} behind the proxy & 110\,049 \\
 \texttt{commitRoot} through the 3-of-5 multisig$^{\ast}$ & 525\,171 \\
